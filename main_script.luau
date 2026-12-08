@@ -329,31 +329,25 @@ local function checkShoulderClearByRaycast(s, side, mySpeed, now)
     params.FilterDescendantsInstances = ignoreList
 
     local dir = travelDir or 1
-    local baseL4 = Road.laneOffset(side, RoadConfig.LANES_PER_SIDE)
-    local laneW = RoadConfig.LANE_WIDTH
     local shX = getLaneX(side, SHOULDER_LANE)
-    local maxScan = math.clamp(mySpeed * 2.3 + 140, 340, 640)
-    local dists = {-6, 25, 65, 115, 175, 250, 340, 440, maxScan}
-    -- 3 линии на высоте бампера (+1.1 стада):
-    -- 1) край белой полосы (0.54*W) — ловит оранжево-белые блоки дорожных работ;
-    -- 2) центр обочины (0.78*W) — ловит конусы/бочки;
-    -- 3) внешний край (0.88*W + 3.8) — ловит стены туннелей и отбойники.
-    local latOffsets = {
-        baseL4 + side * (laneW * 0.54),
-        baseL4 + side * (laneW * 0.78),
-        shX + side * 4.8,
-    }
+    local maxScan = math.clamp(mySpeed * 2.4 + 160, 360, 660)
+    local dists = {-6, 30, 75, 130, 200, 285, 380, 490, maxScan}
 
-    for _, lx in ipairs(latOffsets) do
-        local prevPos = nil
+    -- Сплошной 3D Blockcast размером с корпус машины (9.5 x 2.4 стада) по дуге обочины:
+    -- не имеет слепых щелей между лучами и ловит конусы, блоки дорожных работ, столбы и стены туннелей.
+    local useBlockcast = type(workspace.Blockcast) == "function"
+    if useBlockcast then
+        local boxSize = Vector3.new(9.5, 2.4, 2.0)
+        local prevCf, prevPos = nil, nil
         for _, d in ipairs(dists) do
-            local cf = Road.surfaceAt(s + dir * d, lx)
-            local pos = cf.Position + cf.UpVector * 1.1
-            if prevPos then
-                local res = workspace:Raycast(prevPos, pos - prevPos, params)
-                if res and res.Instance and res.Instance.CanCollide then
+            local cf = Road.surfaceAt(s + dir * d, shX)
+            local pos = cf.Position + cf.UpVector * 1.6
+            if prevPos and prevCf then
+                local delta = pos - prevPos
+                local ok, res = pcall(workspace.Blockcast, workspace, prevCf + prevCf.UpVector * 1.6, boxSize, delta, params)
+                if ok and res and res.Instance and res.Instance.CanCollide then
                     shoulderRayClear = false
-                    shoulderBlockedUntil = now + 1.2
+                    shoulderBlockedUntil = now + 1.4
                     if now - lastShoulderBlockLogAt > 3.0 then
                         lastShoulderBlockLogAt = now
                         local pName = res.Instance.Parent and res.Instance.Parent.Name or "nil"
@@ -363,7 +357,37 @@ local function checkShoulderClearByRaycast(s, side, mySpeed, now)
                     return false
                 end
             end
-            prevPos = pos
+            prevCf, prevPos = cf, pos
+        end
+    else
+        local baseL4 = Road.laneOffset(side, RoadConfig.LANES_PER_SIDE)
+        local laneW = RoadConfig.LANE_WIDTH
+        local latOffsets = {
+            baseL4 + side * (laneW * 0.54),
+            baseL4 + side * (laneW * 0.78),
+            shX + side * 4.8,
+        }
+        for _, lx in ipairs(latOffsets) do
+            local prevPos = nil
+            for _, d in ipairs(dists) do
+                local cf = Road.surfaceAt(s + dir * d, lx)
+                local pos = cf.Position + cf.UpVector * 1.1
+                if prevPos then
+                    local res = workspace:Raycast(prevPos, pos - prevPos, params)
+                    if res and res.Instance and res.Instance.CanCollide then
+                        shoulderRayClear = false
+                        shoulderBlockedUntil = now + 1.4
+                        if now - lastShoulderBlockLogAt > 3.0 then
+                            lastShoulderBlockLogAt = now
+                            local pName = res.Instance.Parent and res.Instance.Parent.Name or "nil"
+                            pushDiag(string.format("SHLD_BLOCK wrapS=%.0f dist=%.0f obj=%s.%s",
+                                wrapS(s), d, pName, res.Instance.Name))
+                        end
+                        return false
+                    end
+                end
+                prevPos = pos
+            end
         end
     end
 
@@ -1358,8 +1382,10 @@ pilot = function(dt)
         local targetSteer = math.clamp(rawSteer + latBoost - latVel * damp, -maxSteer, maxSteer)
 
         -- Плавное ограничение скорости поворота руля (убирает резкие рывки за 1 кадр)
-        local isUrgent = activePlan and (activePlan.decel >= DECEL_HARD or activePlan.isEscape)
-        local maxSteerRate = (isUrgent and 6.5 or 3.6) * math.clamp(dt or 0.016, 0.005, 0.05)
+        local isEmergency = activePlan and (activePlan.decel >= DECEL_FULL or activePlan.isEscape)
+        local isUrgent = activePlan and (activePlan.decel >= DECEL_HARD)
+        local ratePerSec = isEmergency and 16.0 or (isUrgent and 7.5 or 3.8)
+        local maxSteerRate = ratePerSec * math.clamp(dt or 0.016, 0.005, 0.05)
         steer = prevSteer + math.clamp(targetSteer - prevSteer, -maxSteerRate, maxSteerRate)
         steer = math.clamp(steer, -maxSteer, maxSteer)
         prevSteer = steer
