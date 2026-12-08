@@ -882,10 +882,10 @@ local function buildBestPlan(s, x, mySpeed, speedMph, latVelX, curLane, maxUsabl
 
     local shoulderClearAhead = (getSafeMaxLaneAhead(s, mySpeed, 300) == RoadConfig.LANES_PER_SIDE)
     local shoulderRayOk = shoulderClearAhead and checkShoulderClearByRaycast(s, laneSide, mySpeed, now)
-    local shoulderTimedOut = shoulderEnteredAt and ((now - shoulderEnteredAt) >= 2.2) or false
+    local shoulderWantReturn = shoulderEnteredAt and ((now - shoulderEnteredAt) >= 1.8) or false
     local shoulderOnCooldown = now < shoulderCooldownUntil
-    local shoulderPossible = isAggro and (maxUsableLane == RoadConfig.LANES_PER_SIDE) and shoulderRayOk
-        and (speedMph <= 155) and (not shoulderTimedOut) and (not shoulderOnCooldown)
+    local shoulderPhysOk = isAggro and (maxUsableLane == RoadConfig.LANES_PER_SIDE) and shoulderRayOk and (speedMph <= 165)
+    local shoulderCanEnter = shoulderPhysOk and (speedMph <= 155) and (not shoulderOnCooldown)
 
     -- Если машина физически на обочине (curLane == 5), сохраняем clampedCur = 5,
     -- чтобы при закрытии обочины возвращаться плавно в L4 (minL1 = 4), а не прыгать через 2 полосы в L3!
@@ -926,10 +926,15 @@ local function buildBestPlan(s, x, mySpeed, speedMph, latVelX, curLane, maxUsabl
     -- 2) мы уже в крайне правой полосе (L4) или на самой обочине,
     -- 3) впереди в L4 реально есть помеха (< 190 стадов) И соседняя L3 тоже не пустая (< 220) — либо мы уже на обочине завершаем обгон.
     local canUseShoulder = false
-    if shoulderPossible and clampedCur >= RoadConfig.LANES_PER_SIDE then
+    if clampedCur == SHOULDER_LANE and shoulderPhysOk then
+        -- Уже на обочине и впереди физически чисто: оставляем L5 как безопасный запас,
+        -- чтобы НИКОГДА не бросать машину вслепую в занятую L4 по таймеру (CRASH #7-#11).
+        canUseShoulder = true
+        maxL1 = SHOULDER_LANE
+    elseif shoulderCanEnter and clampedCur == RoadConfig.LANES_PER_SIDE then
         local rightDist = laneOpenDist[RoadConfig.LANES_PER_SIDE] or 900
         local leftOfRightDist = laneOpenDist[math.max(1, RoadConfig.LANES_PER_SIDE - 1)] or 900
-        if clampedCur == SHOULDER_LANE or (rightDist < 190 and leftOfRightDist < 220) then
+        if rightDist < 190 and leftOfRightDist < 220 then
             canUseShoulder = true
             maxL1 = SHOULDER_LANE
         end
@@ -962,8 +967,9 @@ local function buildBestPlan(s, x, mySpeed, speedMph, latVelX, curLane, maxUsabl
             if allowed then
                 for l1 = minL1, maxL1 do
                     local onCooldown = (laneCooldownUntil[l1] or 0) > now and (l1 ~= clampedCur) and (not activePlan or activePlan.lane1 ~= l1)
+                    local shoulderSoftBlock = (l1 == SHOULDER_LANE) and shoulderWantReturn and (decel < DECEL_LIGHT)
                     local safe, score = false, 0
-                    if not onCooldown then
+                    if not onCooldown and not shoulderSoftBlock then
                         local entryBuf = (activePlan and activePlan.lane1 ~= l1) and (extraBuf + 5) or extraBuf
                         safe, score = simulateTrajectory(s, x, mySpeed, speedMph, latVelX, l1, decel, isAggro, entryBuf)
                     end
@@ -973,7 +979,7 @@ local function buildBestPlan(s, x, mySpeed, speedMph, latVelX, curLane, maxUsabl
                         local changePenalty = math.abs(l1 - curLane) * (isAggro and 14 or 36)
                         if isShoulder then
                             -- Штраф за нахождение на обочине: используется только для обгона и сразу возвращает в L4, когда L4 открыта.
-                            changePenalty = changePenalty + 480
+                            changePenalty = changePenalty + (shoulderWantReturn and 900 or 480)
                         elseif activePlan and activePlan.lane1 == l1 then
                             local keepBonus = midManeuver and (isAggro and 150 or 180) or (isAggro and 45 or 85)
                             if laneAge < laneCommitSec then
@@ -1177,9 +1183,7 @@ pilot = function(dt)
     end
 
     local shoulderRayNow = (aggressive and maxUsableLane == RoadConfig.LANES_PER_SIDE) and checkShoulderClearByRaycast(s, laneSide, mySpeed, now) or false
-    local shoulderTimedOutNow = shoulderEnteredAt and ((now - shoulderEnteredAt) >= 2.2) or false
-    local shoulderAllowedNow = aggressive and (maxUsableLane == RoadConfig.LANES_PER_SIDE) and shoulderRayNow
-        and (speedMph <= 165) and (not shoulderTimedOutNow) and (now >= shoulderCooldownUntil)
+    local shoulderAllowedNow = aggressive and (maxUsableLane == RoadConfig.LANES_PER_SIDE) and shoulderRayNow and (speedMph <= 165)
 
     local throttle, brake, steer, targetLane, planDecel = 0, 0, 0, math.clamp(curLane, 1, maxUsableLane), 0
     local planChangedNow = false
