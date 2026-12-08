@@ -769,8 +769,9 @@ local function simulateTrajectory(s, x, mySpeed, speedMph, curLatVelX, lane1, de
                 local halfLen = (tonumber(car.length) or 20) * 0.5
 
                 if isLaneChange then
-                    local sideRear = halfLen + (isAggro and 9 or 15)
-                    local sideFront = halfLen + (isAggro and 14 or 24)
+                    local closeMargin = math.max(0, mySpeed - carSpeed) * 0.16
+                    local sideRear = halfLen + (isAggro and 9 or 15) + math.max(0, carSpeed - mySpeed) * 0.16
+                    local sideFront = halfLen + (isAggro and 14 or 24) + extraBuf + closeMargin
                     if ds0 >= -sideRear and ds0 <= sideFront then
                         return false, 0, 0.10, tonumber(car.id) or -1
                     end
@@ -899,7 +900,7 @@ local function buildBestPlan(s, x, mySpeed, speedMph, latVelX, curLane, maxUsabl
     local laneAge = activePlan and (now - (activePlan.laneChangedAt or activePlan.created or now)) or 99
     local decelAge = activePlan and (now - (activePlan.decelChangedAt or activePlan.created or now)) or 99
     local hardBraking = activePlan and (activePlan.decel >= DECEL_HARD or activePlan.isEscape)
-    local laneCommitSec = hardBraking and 0.55 or (isAggro and 0.28 or 0.38)
+    local laneCommitSec = (hardBraking or midManeuver) and 0.55 or (isAggro and 0.30 or 0.40)
     local decelHoldSec = isAggro and 0.24 or 0.32
     local prevDecel = activePlan and activePlan.decel or DECEL_GAS
 
@@ -995,7 +996,7 @@ local function buildBestPlan(s, x, mySpeed, speedMph, latVelX, curLane, maxUsabl
                         -- 2-шаговый стратегический бонус: если за соседней полосой l1 открывается пустая полоса (например L4 из L2),
                         -- поощряем шаг в сторону l1.
                         local reachBonus = 0
-                        if not isShoulder and l1 ~= clampedCur and curOpenDist < 260 then
+                        if not isShoulder and not midManeuver and l1 ~= clampedCur and curOpenDist < 260 then
                             local stepDir = l1 > clampedCur and 1 or -1
                             local bestBeyond = 0
                             local probe = l1 + stepDir
