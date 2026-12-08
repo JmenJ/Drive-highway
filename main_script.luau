@@ -955,7 +955,8 @@ local function buildBestPlan(s, x, mySpeed, speedMph, latVelX, curLane, maxUsabl
                     local onCooldown = (laneCooldownUntil[l1] or 0) > now and (l1 ~= clampedCur) and (not activePlan or activePlan.lane1 ~= l1)
                     local safe, score = false, 0
                     if not onCooldown then
-                        safe, score = simulateTrajectory(s, x, mySpeed, speedMph, latVelX, l1, decel, isAggro, extraBuf)
+                        local entryBuf = (activePlan and activePlan.lane1 ~= l1) and (extraBuf + 5) or extraBuf
+                        safe, score = simulateTrajectory(s, x, mySpeed, speedMph, latVelX, l1, decel, isAggro, entryBuf)
                     end
                     if safe then
                         foundSafeInTier = true
@@ -1037,20 +1038,24 @@ local function buildBestPlan(s, x, mySpeed, speedMph, latVelX, curLane, maxUsabl
                     and math.abs(car.lateral - lx) < laneW then
                     local ds = Road.deltaS(s, car.dist) * travelDir
                     if ds >= -10 then frontD = math.min(frontD, ds) end
-                    if ds >= -20 and ds <= 42 then sideBlocked = true end
+                    if ds >= -22 and ds <= 55 then sideBlocked = true end
                 end
             end
 
             local val = hitT * 1000 + frontD
-            if l1 ~= curLane and not sideBlocked then
-                val = val + 220
+            if l1 ~= curLane then
+                if sideBlocked then
+                    val = val - 600
+                else
+                    val = val + 260
+                end
             end
-            if activePlan and activePlan.lane1 == l1 and hitT > 0.25 then
-                val = val + (laneAge < laneCommitSec and 380 or 220)
+            if activePlan and activePlan.lane1 == l1 and hitT > 0.25 and not sideBlocked then
+                val = val + (laneAge < laneCommitSec and 420 or 240)
             end
-            -- В аварийном режиме не перекидываем руль через полосу против сильной боковой инерции
-            if math.abs(latVelX) > 6.5 and ((lx - x) * latVelX < -1.0) then
-                val = val - (250 + math.abs(latVelX) * 20)
+            -- В аварийном режиме штрафуем реверс только при реально сильной боковой инерции (>10)
+            if math.abs(latVelX) > 10.0 and ((lx - x) * latVelX < -1.0) then
+                val = val - (220 + math.abs(latVelX) * 18)
             end
             if val > bestEscapeVal then
                 bestEscapeVal = val
@@ -1257,8 +1262,18 @@ pilot = function(dt)
 
         local point = Road.pointAt(s + travelDir * aheadDist, targetX)
         local localPoint = root.CFrame:PointToObjectSpace(point)
-        local steerDiv = isChanging and 0.36 or 0.44
+        local steerDiv = isChanging and (aggressive and 0.30 or 0.33) or 0.44
         local rawSteer = math.atan2(localPoint.X, -localPoint.Z) / steerDiv
+
+        local maxSteer = getMaxSteerForSpeed(speedMph)
+        local latBoost = 0
+        if isChanging then
+            -- Помощь по боковой скорости: чтобы при перестроении на дуге/высокой скорости машина
+            -- реально выходила на целевую боковую скорость, а не зависала на str=-0.39 (CRASH #1).
+            local signedErr = (targetX - x) * travelDir
+            local desiredLatV = math.clamp(signedErr * 2.4, -16, 16)
+            latBoost = math.clamp((desiredLatV - latVel) * 0.022, -0.34, 0.34) * (0.5 + 0.5 * maxSteer)
+        end
 
         local damp
         if lateralErr > 4.0 then
@@ -1266,8 +1281,7 @@ pilot = function(dt)
         else
             damp = aggressive and 0.012 or 0.014
         end
-        local maxSteer = getMaxSteerForSpeed(speedMph)
-        steer = math.clamp(rawSteer - latVel * damp, -maxSteer, maxSteer)
+        steer = math.clamp(rawSteer + latBoost - latVel * damp, -maxSteer, maxSteer)
 
         local desired = targetMph
         if State.inStartArea then
