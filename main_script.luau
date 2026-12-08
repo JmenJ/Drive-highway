@@ -287,6 +287,15 @@ local function getSafeMaxLaneAhead(s, mySpeed)
     return math.clamp(lanes, 1, RoadConfig.LANES_PER_SIDE)
 end
 
+local SHOULDER_LANE = RoadConfig.LANES_PER_SIDE + 1
+
+local function getLaneX(side, lane)
+    if lane == SHOULDER_LANE then
+        return Road.laneOffset(side, RoadConfig.LANES_PER_SIDE) + side * (RoadConfig.LANE_WIDTH * 0.85)
+    end
+    return Road.laneOffset(side, math.clamp(lane, 1, RoadConfig.LANES_PER_SIDE))
+end
+
 local function calcEdgeGap(side, x, maxUsableLane)
     local outerBorderX = Road.laneOffset(side, maxUsableLane) + side * (RoadConfig.LANE_WIDTH * 0.5)
     return (outerBorderX - x) * side - 4.0
@@ -564,7 +573,7 @@ local function calcForwardMotion(v0, decel, t)
 end
 
 local function predictStateAt(x0, mySpeed, speedMph, curLatVelX, lane1, decel, isAggro, targetT)
-    local x1 = Road.laneOffset(laneSide, lane1)
+    local x1 = getLaneX(laneSide, lane1)
     local steerScale = getMaxSteerForSpeed(speedMph)
     local maxLatSpeed = (isAggro and 18 or 14) * (0.45 + 0.55 * steerScale)
     local latAccel = (isAggro and 42 or 30) * (0.45 + 0.55 * steerScale)
@@ -589,7 +598,7 @@ local timeStepsAggro = {0.08, 0.22, 0.40, 0.64, 0.92, 1.25}
 local timeStepsNormal = {0.10, 0.26, 0.50, 0.80, 1.12, 1.45, 1.65}
 
 local function simulateTrajectory(s, x, mySpeed, speedMph, curLatVelX, lane1, decel, isAggro, extraFrontBuf)
-    local x1 = Road.laneOffset(laneSide, lane1)
+    local x1 = getLaneX(laneSide, lane1)
     local steerScale = getMaxSteerForSpeed(speedMph)
     local maxLatSpeed = (isAggro and 18 or 14) * (0.45 + 0.55 * steerScale)
     local latAccel = (isAggro and 42 or 30) * (0.45 + 0.55 * steerScale)
@@ -699,7 +708,7 @@ local function simulateTrajectory(s, x, mySpeed, speedMph, curLatVelX, lane1, de
         standoffPenalty = (standoffDist - minClearance) * (isAggro and 2.2 or 3.2)
     end
 
-    local score = farClear + math.min(minClearance, 220) * 0.65 - decel * 8 - standoffPenalty
+    local score = farClear + math.min(minClearance, 220) * 0.65 - decel * 12 - standoffPenalty
     return safe, score, firstHitT, -1
 end
 
@@ -780,11 +789,13 @@ local function buildBestPlan(s, x, mySpeed, speedMph, latVelX, curLane, maxUsabl
     local bestPlan = nil
     local bestScore = -1e9
 
-    local clampedCur = math.clamp(curLane, 1, maxUsableLane)
+    local shoulderPossible = isAggro and (maxUsableLane == RoadConfig.LANES_PER_SIDE)
+    local maxAllowedLane = shoulderPossible and SHOULDER_LANE or maxUsableLane
+    local clampedCur = math.clamp(curLane, 1, maxAllowedLane)
     local minL1 = math.max(1, clampedCur - 1)
     local maxL1 = math.min(maxUsableLane, clampedCur + 1)
 
-    local midManeuver = activePlan and math.abs(Road.laneOffset(laneSide, activePlan.lane1) - x) > 2.5
+    local midManeuver = activePlan and math.abs(getLaneX(laneSide, activePlan.lane1) - x) > 2.5
     local laneAge = activePlan and (now - (activePlan.laneChangedAt or activePlan.created or now)) or 99
     local decelAge = activePlan and (now - (activePlan.decelChangedAt or activePlan.created or now)) or 99
     local laneCommitSec = isAggro and 0.25 or 0.35
@@ -809,7 +820,21 @@ local function buildBestPlan(s, x, mySpeed, speedMph, latVelX, curLane, maxUsabl
         end
         laneOpenDist[l] = fDist
     end
-    local curOpenDist = laneOpenDist[clampedCur] or 0
+    local curOpenDist = laneOpenDist[math.min(clampedCur, maxUsableLane)] or 0
+
+    -- Разрешаем обгон по обочине (SHOULDER_LANE) в AGGRESSIVE, только если:
+    -- 1) нет сужений впереди (maxUsableLane == LANES_PER_SIDE),
+    -- 2) мы уже в крайне правой полосе (L4) или на самой обочине,
+    -- 3) впереди в L4 реально есть помеха (< 190 стадов) И соседняя L3 тоже не пустая (< 220) — либо мы уже на обочине завершаем обгон.
+    local canUseShoulder = false
+    if shoulderPossible and clampedCur >= RoadConfig.LANES_PER_SIDE then
+        local rightDist = laneOpenDist[RoadConfig.LANES_PER_SIDE] or 900
+        local leftOfRightDist = laneOpenDist[math.max(1, RoadConfig.LANES_PER_SIDE - 1)] or 900
+        if clampedCur == SHOULDER_LANE or (rightDist < 190 and leftOfRightDist < 220) then
+            canUseShoulder = true
+            maxL1 = SHOULDER_LANE
+        end
+    end
 
     local decelTiers = {
         {DECEL_GAS, DECEL_COAST},
@@ -840,21 +865,25 @@ local function buildBestPlan(s, x, mySpeed, speedMph, latVelX, curLane, maxUsabl
                     local safe, score = simulateTrajectory(s, x, mySpeed, speedMph, latVelX, l1, decel, isAggro, extraBuf)
                     if safe then
                         foundSafeInTier = true
+                        local isShoulder = (l1 == SHOULDER_LANE)
                         local changePenalty = math.abs(l1 - curLane) * (isAggro and 14 or 36)
-                        if activePlan and activePlan.lane1 == l1 then
+                        if isShoulder then
+                            -- Штраф за нахождение на обочине: используется только для обгона и сразу возвращает в L4, когда L4 открыта.
+                            changePenalty = changePenalty + 340
+                        elseif activePlan and activePlan.lane1 == l1 then
                             local keepBonus = midManeuver and (isAggro and 150 or 180) or (isAggro and 45 or 85)
                             if laneAge < laneCommitSec then
                                 keepBonus = keepBonus + (isAggro and 150 or 180)
                             end
                             changePenalty = changePenalty - keepBonus
                         end
-                        -- Небольшой бонус за сохранение текущего уровня decel (убирает мелкое переключение d=0 <-> d=5)
-                        local decelKeepBonus = (activePlan and activePlan.decel == decel) and 38 or 0
+                        -- Умеренный бонус за сохранение decel (для COAST всего 12, чтобы d=0 всегда выигрывал на пустой дороге)
+                        local decelKeepBonus = (activePlan and activePlan.decel == decel) and (decel == DECEL_COAST and 12 or 24) or 0
 
                         -- 2-шаговый стратегический бонус: если за соседней полосой l1 открывается пустая полоса (например L4 из L2),
                         -- поощряем шаг в сторону l1.
                         local reachBonus = 0
-                        if l1 ~= clampedCur then
+                        if not isShoulder and l1 ~= clampedCur then
                             local stepDir = l1 > clampedCur and 1 or -1
                             local bestBeyond = 0
                             local probe = l1 + stepDir
@@ -869,7 +898,7 @@ local function buildBestPlan(s, x, mySpeed, speedMph, latVelX, curLane, maxUsabl
                         end
 
                         -- Штраф за резкий реверс руля против сильной боковой скорости (предотвращает L1->L3 при latV=-15)
-                        local targetX = Road.laneOffset(laneSide, l1)
+                        local targetX = getLaneX(laneSide, l1)
                         local reversingLat = math.abs(latVelX) > 6.5 and ((targetX - x) * latVelX < -1.0)
                         local revPenalty = reversingLat and (math.abs(latVelX) * 18) or 0
                         local finalScore = score + decelKeepBonus + reachBonus - changePenalty - revPenalty
@@ -904,7 +933,7 @@ local function buildBestPlan(s, x, mySpeed, speedMph, latVelX, curLane, maxUsabl
 
         for l1 = minL1, maxL1 do
             local _, _, hitT = simulateTrajectory(s, x, mySpeed, speedMph, latVelX, l1, DECEL_FULL, isAggro, 0)
-            local lx = Road.laneOffset(laneSide, l1)
+            local lx = getLaneX(laneSide, l1)
             local frontD = 900
             local sideBlocked = false
 
@@ -1014,8 +1043,9 @@ pilot = function(dt)
 
     local curLane = 1
     local bestDist = math.huge
-    for i = 1, RoadConfig.LANES_PER_SIDE do
-        local d = math.abs(Road.laneOffset(laneSide, i) - x)
+    local maxDetectLane = (aggressive and maxUsableLane == RoadConfig.LANES_PER_SIDE) and SHOULDER_LANE or RoadConfig.LANES_PER_SIDE
+    for i = 1, maxDetectLane do
+        local d = math.abs(getLaneX(laneSide, i) - x)
         if d < bestDist then
             bestDist = d
             curLane = i
@@ -1042,7 +1072,7 @@ pilot = function(dt)
 
         if not activePlan then
             replanReason = "init"
-        elseif activePlan.lane1 > maxUsableLane then
+        elseif activePlan.lane1 > ((aggressive and maxUsableLane == RoadConfig.LANES_PER_SIDE) and SHOULDER_LANE or maxUsableLane) then
             replanReason = "lane_closed"
         else
             local stillSafe, curScore, hitT, hitId = simulateTrajectory(s, x, mySpeed, speedMph, latVelX, activePlan.lane1, activePlan.decel, aggressive, 0)
@@ -1105,9 +1135,10 @@ pilot = function(dt)
             end
         end
 
-        targetLane = math.clamp(activePlan.lane1, 1, maxUsableLane)
+        local maxTargetLane = (aggressive and maxUsableLane == RoadConfig.LANES_PER_SIDE) and SHOULDER_LANE or maxUsableLane
+        targetLane = math.clamp(activePlan.lane1, 1, maxTargetLane)
         planDecel = activePlan.decel
-        local targetX = Road.laneOffset(laneSide, targetLane)
+        local targetX = getLaneX(laneSide, targetLane)
 
         local lateralErr = math.abs(targetX - x)
         local isChanging = lateralErr > 2.2
