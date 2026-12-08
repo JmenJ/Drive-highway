@@ -809,7 +809,8 @@ local function simulateTrajectory(s, x, mySpeed, speedMph, curLatVelX, lane1, de
                 local closeK = isAggro and 0.12 or 0.16
                 local midPullAway = math.max(0, mySpeed - carSpeed) * (isAggro and 0.14 or 0.08)
                 local midRear = math.max(halfLen - 3, halfLen + (isAggro and 10 or 16) + math.max(0, carSpeed - mySpeed) * closeK - midPullAway)
-                local midFront = halfLen + (isAggro and 16 or 24) + extraBuf + math.max(0, mySpeed - carSpeed) * closeK
+                local midAheadPull = math.max(0, carSpeed - mySpeed) * (isAggro and 0.14 or 0.08)
+                local midFront = math.max(halfLen + 7, halfLen + (isAggro and 16 or 24) + extraBuf + math.max(0, mySpeed - carSpeed) * closeK - midAheadPull)
                 if ds0 >= -midRear and ds0 <= midFront then
                     return false, 0, 0.10, tonumber(car.id) or -1
                 end
@@ -828,7 +829,8 @@ local function simulateTrajectory(s, x, mySpeed, speedMph, curLatVelX, lane1, de
                     -- разрешаем начинать перестроение раньше (к моменту пересечения линии она уже будет далеко сзади).
                     local pullAway = math.max(0, mySpeed - carSpeed) * (isAggro and 0.15 or 0.08)
                     local sideRear = math.max(halfLen - 4, halfLen + (isAggro and 9 or 15) + math.max(0, carSpeed - mySpeed) * closeK - pullAway)
-                    local sideFront = halfLen + (isAggro and 14 or 24) + extraBuf + closeMargin
+                    local aheadPullAway = math.max(0, carSpeed - mySpeed) * (isAggro and 0.14 or 0.08)
+                    local sideFront = math.max(halfLen + 6, halfLen + (isAggro and 14 or 24) + extraBuf + closeMargin - aheadPullAway)
                     if ds0 >= -sideRear and ds0 <= sideFront then
                         return false, 0, 0.10, tonumber(car.id) or -1
                     end
@@ -922,9 +924,11 @@ local function decelToControls(decel, desiredMph, speedMph)
     elseif decel >= DECEL_HARD then
         return 0, 0.85
     elseif decel >= DECEL_LIGHT then
-        -- Защита стрика x100 (>70 км/ч): не душим скорость ниже STREAK_FLOOR_MPH мягким тормозом
-        if speedMph <= STREAK_FLOOR_MPH + 2 then
+        -- Защита стрика x100 (>70 км/ч): ниже 45.5 mph (~73 км/ч) переходим в накат, а между 45.5 и 49 притормаживаем мягко (0.30)
+        if speedMph <= 45.5 then
             return 0, 0
+        elseif speedMph <= STREAK_FLOOR_MPH + 2 then
+            return 0, 0.30
         end
         return 0, 0.45
     elseif decel >= DECEL_COAST then
@@ -1019,7 +1023,51 @@ local function buildBestPlan(s, x, mySpeed, speedMph, latVelX, curLane, maxUsabl
         end
     end
 
-    local decelTiers = {
+    -- Детектор «коробочки» (затупка): впереди близко медленная машина (<95), сбоку рядом машина мешает уйти,
+    -- но на трассе есть заметно более пустая полоса. Вместо зависания рядом тормозим (d=24), откатываемся за соседа и объезжаем!
+    local boxedIn = false
+    if clampedCur ~= SHOULDER_LANE and curOpenDist < 95 and speedMph > 45.5 then
+        local bestOtherDist = 0
+        for l = 1, maxUsableLane do
+            if l ~= clampedCur then
+                bestOtherDist = math.max(bestOtherDist, laneOpenDist[l] or 0)
+            end
+        end
+        if bestOtherDist > curOpenDist + 130 then
+            local allAdjSideBlocked = true
+            local adjList = {}
+            if clampedCur > 1 then adjList[#adjList + 1] = clampedCur - 1 end
+            if clampedCur < maxUsableLane then adjList[#adjList + 1] = clampedCur + 1 end
+            for _, adjL in ipairs(adjList) do
+                local adjX = Road.laneOffset(laneSide, adjL)
+                local hasSideCar = false
+                for i = 1, recordCount do
+                    local car = records[i]
+                    if car and type(car.lateral) == "number" and type(car.dist) == "number"
+                        and math.abs(car.lateral - adjX) < openLaneW then
+                        local ds = Road.deltaS(s, car.dist) * travelDir
+                        if ds >= -18 and ds <= 32 then
+                            hasSideCar = true
+                            break
+                        end
+                    end
+                end
+                if not hasSideCar then
+                    allAdjSideBlocked = false
+                    break
+                end
+            end
+            if #adjList > 0 and allAdjSideBlocked then
+                boxedIn = true
+            end
+        end
+    end
+
+    local decelTiers = boxedIn and {
+        {DECEL_LIGHT},
+        {DECEL_HARD},
+        {DECEL_FULL},
+    } or {
         {DECEL_GAS, DECEL_COAST},
         {DECEL_LIGHT},
         {DECEL_HARD},
