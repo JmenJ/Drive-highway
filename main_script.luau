@@ -782,7 +782,8 @@ local function simulateTrajectory(s, x, mySpeed, speedMph, curLatVelX, lane1, de
                 local carSpeed = (tonumber(car.speed) or 70) * carDir
                 local halfLen = (tonumber(car.length) or 20) * 0.5
                 local closeK = isAggro and 0.12 or 0.16
-                local midRear = halfLen + (isAggro and 10 or 16) + math.max(0, carSpeed - mySpeed) * closeK
+                local midPullAway = math.max(0, mySpeed - carSpeed) * (isAggro and 0.14 or 0.08)
+                local midRear = math.max(halfLen - 3, halfLen + (isAggro and 10 or 16) + math.max(0, carSpeed - mySpeed) * closeK - midPullAway)
                 local midFront = halfLen + (isAggro and 16 or 24) + extraBuf + math.max(0, mySpeed - carSpeed) * closeK
                 if ds0 >= -midRear and ds0 <= midFront then
                     return false, 0, 0.10, tonumber(car.id) or -1
@@ -798,7 +799,10 @@ local function simulateTrajectory(s, x, mySpeed, speedMph, curLatVelX, lane1, de
                 if isLaneChange then
                     local closeK = isAggro and 0.12 or 0.16
                     local closeMargin = math.max(0, mySpeed - carSpeed) * closeK
-                    local sideRear = halfLen + (isAggro and 9 or 15) + math.max(0, carSpeed - mySpeed) * closeK
+                    -- Вариант B: если мы заметно быстрее машины сбоку и уже уходим вперёд от её капота,
+                    -- разрешаем начинать перестроение раньше (к моменту пересечения линии она уже будет далеко сзади).
+                    local pullAway = math.max(0, mySpeed - carSpeed) * (isAggro and 0.15 or 0.08)
+                    local sideRear = math.max(halfLen - 4, halfLen + (isAggro and 9 or 15) + math.max(0, carSpeed - mySpeed) * closeK - pullAway)
                     local sideFront = halfLen + (isAggro and 14 or 24) + extraBuf + closeMargin
                     if ds0 >= -sideRear and ds0 <= sideFront then
                         return false, 0, 0.10, tonumber(car.id) or -1
