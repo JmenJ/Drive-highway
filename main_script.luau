@@ -585,8 +585,8 @@ local function predictStateAt(x0, mySpeed, speedMph, curLatVelX, lane1, decel, i
     return curX, vNow
 end
 
-local timeStepsAggro = {0.08, 0.22, 0.42, 0.68, 0.96, 1.25, 1.50}
-local timeStepsNormal = {0.10, 0.26, 0.50, 0.80, 1.12, 1.45, 1.75}
+local timeStepsAggro = {0.08, 0.22, 0.40, 0.64, 0.92, 1.25}
+local timeStepsNormal = {0.10, 0.26, 0.50, 0.80, 1.12, 1.45, 1.65}
 
 local function simulateTrajectory(s, x, mySpeed, speedMph, curLatVelX, lane1, decel, isAggro, extraFrontBuf)
     local x1 = Road.laneOffset(laneSide, lane1)
@@ -667,8 +667,8 @@ local function simulateTrajectory(s, x, mySpeed, speedMph, curLatVelX, lane1, de
                 local halfLen = (tonumber(car.length) or 20) * 0.5
 
                 if isLaneChange then
-                    local sideRear = halfLen + (isAggro and 10 or 15)
-                    local sideFront = halfLen + (isAggro and 20 or 26)
+                    local sideRear = halfLen + (isAggro and 9 or 15)
+                    local sideFront = halfLen + (isAggro and 14 or 24)
                     if ds0 >= -sideRear and ds0 <= sideFront then
                         return false, 0, 0.10, tonumber(car.id) or -1
                     end
@@ -677,12 +677,13 @@ local function simulateTrajectory(s, x, mySpeed, speedMph, curLatVelX, lane1, de
                 local dsFar = ds0 + carSpeed * horizon - finalDist
                 if dsFar > 0 then
                     farClear = math.min(farClear, dsFar)
-                    -- Аналитическая RSS-проверка тормозного пути после горизонта:
-                    -- если на скорости vEnd мы уже не успеем оттормозиться до carSpeed, план небезопасен.
-                    if vEnd > carSpeed + 4 then
+                    -- Аналитическая RSS-проверка тормозного пути после горизонта.
+                    -- В AGGRESSIVE допуск плотнее (0.78 от полного запаса), чтобы не тормозить за 450 стадов.
+                    if vEnd > carSpeed + 5 then
                         local dv = vEnd - carSpeed
-                        local stopNeed = (dv * dv) / (2 * aEmerg)
-                        local rssBuf = halfLen + (isAggro and 16 or 22) + extraBuf
+                        local rssScale = isAggro and 0.78 or 0.95
+                        local stopNeed = ((dv * dv) / (2 * aEmerg)) * rssScale
+                        local rssBuf = halfLen + (isAggro and 12 or 20) + extraBuf
                         if dsFar < (rssBuf + stopNeed) then
                             return false, 0, horizon, tonumber(car.id) or -1
                         end
@@ -692,10 +693,10 @@ local function simulateTrajectory(s, x, mySpeed, speedMph, curLatVelX, lane1, de
         end
     end
 
-    local standoffDist = mySpeed * (isAggro and 0.50 or 0.75) + (isAggro and 24 or 34)
+    local standoffDist = mySpeed * (isAggro and 0.34 or 0.68) + (isAggro and 16 or 30)
     local standoffPenalty = 0
     if decel == DECEL_GAS and minClearance < standoffDist then
-        standoffPenalty = (standoffDist - minClearance) * 3.5
+        standoffPenalty = (standoffDist - minClearance) * (isAggro and 2.2 or 3.2)
     end
 
     local score = farClear + math.min(minClearance, 220) * 0.65 - decel * 8 - standoffPenalty
@@ -792,6 +793,24 @@ local function buildBestPlan(s, x, mySpeed, speedMph, latVelX, curLane, maxUsabl
 
     -- Первый эшелон: газ и накат оцениваются вместе, чтобы при сближении машина могла
     -- отпустить газ и откатиться назад вместо прилипания к бамперу.
+    -- Оценка открытости всех доступных полос впереди (1 раз на пересчёт, для 2-шагового обзора на пустые L4/L1)
+    local laneOpenDist = {}
+    local openLaneW = RoadConfig.LANE_WIDTH * 0.6
+    for l = 1, maxUsableLane do
+        local lx = Road.laneOffset(laneSide, l)
+        local fDist = 900
+        for i = 1, recordCount do
+            local car = records[i]
+            if car and type(car.lateral) == "number" and type(car.dist) == "number"
+                and math.abs(car.lateral - lx) < openLaneW then
+                local ds = Road.deltaS(s, car.dist) * travelDir
+                if ds >= -8 then fDist = math.min(fDist, ds) end
+            end
+        end
+        laneOpenDist[l] = fDist
+    end
+    local curOpenDist = laneOpenDist[clampedCur] or 0
+
     local decelTiers = {
         {DECEL_GAS, DECEL_COAST},
         {DECEL_LIGHT},
@@ -821,19 +840,39 @@ local function buildBestPlan(s, x, mySpeed, speedMph, latVelX, curLane, maxUsabl
                     local safe, score = simulateTrajectory(s, x, mySpeed, speedMph, latVelX, l1, decel, isAggro, extraBuf)
                     if safe then
                         foundSafeInTier = true
-                        local changePenalty = math.abs(l1 - curLane) * (isAggro and 22 or 40)
+                        local changePenalty = math.abs(l1 - curLane) * (isAggro and 14 or 36)
                         if activePlan and activePlan.lane1 == l1 then
-                            local keepBonus = midManeuver and 180 or 90
+                            local keepBonus = midManeuver and (isAggro and 150 or 180) or (isAggro and 45 or 85)
                             if laneAge < laneCommitSec then
-                                keepBonus = keepBonus + 180
+                                keepBonus = keepBonus + (isAggro and 150 or 180)
                             end
                             changePenalty = changePenalty - keepBonus
                         end
+                        -- Небольшой бонус за сохранение текущего уровня decel (убирает мелкое переключение d=0 <-> d=5)
+                        local decelKeepBonus = (activePlan and activePlan.decel == decel) and 38 or 0
+
+                        -- 2-шаговый стратегический бонус: если за соседней полосой l1 открывается пустая полоса (например L4 из L2),
+                        -- поощряем шаг в сторону l1.
+                        local reachBonus = 0
+                        if l1 ~= clampedCur then
+                            local stepDir = l1 > clampedCur and 1 or -1
+                            local bestBeyond = 0
+                            local probe = l1 + stepDir
+                            while probe >= 1 and probe <= maxUsableLane do
+                                bestBeyond = math.max(bestBeyond, laneOpenDist[probe] or 0)
+                                probe = probe + stepDir
+                            end
+                            local gain = bestBeyond - curOpenDist
+                            if gain > 90 then
+                                reachBonus = math.min(gain * (isAggro and 0.42 or 0.28), isAggro and 220 or 140)
+                            end
+                        end
+
                         -- Штраф за резкий реверс руля против сильной боковой скорости (предотвращает L1->L3 при latV=-15)
                         local targetX = Road.laneOffset(laneSide, l1)
                         local reversingLat = math.abs(latVelX) > 6.5 and ((targetX - x) * latVelX < -1.0)
                         local revPenalty = reversingLat and (math.abs(latVelX) * 18) or 0
-                        local finalScore = score - changePenalty - revPenalty
+                        local finalScore = score + decelKeepBonus + reachBonus - changePenalty - revPenalty
                         if finalScore > bestScore then
                             bestScore = finalScore
                             bestPlan = {
