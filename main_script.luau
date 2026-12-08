@@ -733,7 +733,16 @@ local function simulateTrajectory(s, x, mySpeed, speedMph, curLatVelX, lane1, de
 
                     if not (ds0 < -halfLen and carSpeed <= vNow) then
                         local dsT = ds0 + carSpeed * t - myDist
-                        local frontBuf = halfLen + (isAggro and 15 or 20) + extraBuf
+                        local carInTargetLane = math.abs(car.lateral - x1) < halfLat
+                        local leavingOldCar = (math.abs(x1 - x) > 3.5) and (not carInTargetLane)
+                        local frontBuf
+                        if leavingOldCar then
+                            -- Уходим из своей полосы в свободную соседнюю: не применяем entryBuf к машине в старой полосе,
+                            -- чтобы не запирать себя за её бампером (баг «нюханья» при свободной L2).
+                            frontBuf = halfLen + (isAggro and 12 or 15)
+                        else
+                            frontBuf = halfLen + (isAggro and 15 or 20) + extraBuf
+                        end
                         local rearBuf = (carSpeed <= vNow) and (halfLen + (isAggro and 6 or 10)) or (halfLen + (isAggro and 15 or 20))
 
                         if dsT >= -rearBuf and dsT <= frontBuf then
