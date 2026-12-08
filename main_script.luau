@@ -751,8 +751,10 @@ local function simulateTrajectory(s, x, mySpeed, speedMph, curLatVelX, lane1, de
         end
     end
 
-    -- Проверка бокового слепого пятна при перестроении (убирает L1:OPEN при f=15 рядом)
+    -- Проверка бокового слепого пятна при перестроении (включая промежуточную полосу для 2-полосного обхода «вариант B»)
     local isLaneChange = math.abs(x1 - x) > 3.5
+    local isTwoLaneSweep = math.abs(x1 - x) > (RoadConfig.LANE_WIDTH * 1.35)
+    local midX = (x + x1) * 0.5
     local farClear = 900
     local horizon = steps[#steps]
     local vEnd, finalDist = calcForwardMotion(mySpeed, decel, horizon)
@@ -763,7 +765,22 @@ local function simulateTrajectory(s, x, mySpeed, speedMph, curLatVelX, lane1, de
         if car and type(car.lateral) == "number" and type(car.dist) == "number" then
             local carW = tonumber(car.width) or 8.5
             local extraW = (car.changing or (tonumber(car.indicator) or 0) ~= 0) and 1.8 or 0
-            if math.abs(car.lateral - x1) < (carW * 0.5 + 4.9 + extraW) then
+            local latLim = carW * 0.5 + 4.9 + extraW
+
+            if isTwoLaneSweep and math.abs(car.lateral - midX) < latLim then
+                local ds0 = Road.deltaS(s, car.dist) * travelDir
+                local carDir = (tonumber(car.dir) or travelDir) * travelDir
+                local carSpeed = (tonumber(car.speed) or 70) * carDir
+                local halfLen = (tonumber(car.length) or 20) * 0.5
+                local closeK = isAggro and 0.12 or 0.16
+                local midRear = halfLen + (isAggro and 10 or 16) + math.max(0, carSpeed - mySpeed) * closeK
+                local midFront = halfLen + (isAggro and 16 or 24) + extraBuf + math.max(0, mySpeed - carSpeed) * closeK
+                if ds0 >= -midRear and ds0 <= midFront then
+                    return false, 0, 0.10, tonumber(car.id) or -1
+                end
+            end
+
+            if math.abs(car.lateral - x1) < latLim then
                 local ds0 = Road.deltaS(s, car.dist) * travelDir
                 local carDir = (tonumber(car.dir) or travelDir) * travelDir
                 local carSpeed = (tonumber(car.speed) or 70) * carDir
@@ -932,6 +949,12 @@ local function buildBestPlan(s, x, mySpeed, speedMph, latVelX, curLane, maxUsabl
         laneOpenDist[l] = fDist
     end
     local curOpenDist = laneOpenDist[math.min(clampedCur, maxUsableLane)] or 0
+    -- Вариант B (2-полосный обход): если впереди помеха и соседняя полоса занята дальше по курсу,
+    -- разрешаем сразу просчитать уход через 2 полосы (curLane ± 2) в пустой коридор на полном газе!
+    if clampedCur ~= SHOULDER_LANE and curOpenDist < (isAggro and 380 or 280) then
+        minL1 = math.min(maxUsableLane, math.max(1, clampedCur - 2))
+        maxL1 = math.min(maxUsableLane, clampedCur + 2)
+    end
 
     -- Разрешаем обгон по обочине (SHOULDER_LANE) в AGGRESSIVE, только если:
     -- 1) нет сужений впереди (maxUsableLane == LANES_PER_SIDE),
