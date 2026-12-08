@@ -32,7 +32,7 @@ assert(type(Controls.placeAt) == "function" and type(Road.nearestS) == "function
 local alive, farming, boost, autoDaily = true, false, true, true
 local aggressive = false
 local speedSteps = {90, 120, 150, 180, 210, 240}
-local speedIndex = 1
+local speedIndex = 6
 local targetMph = speedSteps[speedIndex]
 local links, buttons = {}, {}
 local previousPilot, pilot
@@ -76,7 +76,7 @@ local baseRacerVol = racerOut and racerOut.Volume or 1.0
 local baseMusicVol = musicGroup and musicGroup.Volume or 1.86
 local worldSteps = {1.0, 0.5, 0.25, 0.1, 0.0}
 local musicSteps = {1.0, 1.5, 2.0, 2.5, 3.0, 0.5, 0.0}
-local worldVolIdx = 1
+local worldVolIdx = 2
 local musicVolIdx = 1
 
 local function applyAudio()
@@ -1304,10 +1304,10 @@ local function ensureCar()
     end
 end
 
-local farmButton = button("Auto farm: OFF", 0, function() toggleFarm(not farming) end)
+local farmButton = button("Auto farm: ON", 0, function() toggleFarm(not farming) end)
 local boostButton = button("Score boost: ON", 1, function() boost = not boost end)
 local dailyButton = button("Daily reward: AUTO", 2, function() autoDaily = not autoDaily end)
-local speedButton = button("Cruise speed: 90 mph", 3, function()
+local speedButton = button("Cruise speed: 240 mph", 3, function()
     speedIndex = (speedIndex % #speedSteps) + 1
     targetMph = speedSteps[speedIndex]
 end)
@@ -1359,7 +1359,7 @@ local diagButton = button("Copy diag log (0)", 10, function()
         note = "Saved to " .. DIAG_FILE .. " (no clipboard)."
     end
 end)
-local worldVolButton = button("World/Engine vol: 100%", 11, function()
+local worldVolButton = button("World/Engine vol: 50%", 11, function()
     worldVolIdx = (worldVolIdx % #worldSteps) + 1
     local mult = worldSteps[worldVolIdx]
     if racerOut and racerOut.Parent then
@@ -1382,6 +1382,10 @@ local calButton = button("Brake cal: OFF", 13, function()
     calState = nil
     note = calEnabled and "Brake cal armed (needs clear lane)" or "Brake cal cancelled."
 end)
+
+applyAudio()
+toggleFarm(true)
+farmButton.BackgroundColor3 = Color3.fromRGB(28, 94, 80)
 
 local close = make("TextButton", {Text = "x", Size = UDim2.fromOffset(32, 32),
     Position = UDim2.new(1, -38, 0, 5), BackgroundTransparency = 1,

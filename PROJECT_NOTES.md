@@ -33,6 +33,8 @@
   - Для `AGGRESSIVE` откалиброваны `timeStepsAggro` (`1.25 с`), `rssScale = 0.78`, `rssBuf = halfLen + 12`, `sideFront = halfLen + 14`, `standoffDist = v * 0.34 + 16`, снижен барьер смены полосы (`changePenalty 14`, `keepBonus 45` вне манёвра).
   - Добавлен бонус удержания текущего `decel` (`decelKeepBonus = +38`), убирающий мелкие переключения `d=0 ↔ d=5` при ровной езде за трафиком.
 
+- **Настройки по умолчанию:** `Auto farm = ON` (через `toggleFarm(true)` при старте), `Cruise speed = 240 mph` (`speedIndex = 6`), `World/Engine vol = 50%` (`worldVolIdx = 2`).
+
 ## Текущие приоритеты
 1. Прогнать заезд в `AGGRESSIVE` на 240 mph и проверить баланс: **0 аварий + активные обгоны в пустые полосы (включая через 1 полосу)** без ранних `FORCED_BRAKE` за 350–450 стадов.
 2. При появлении новых логов `PERF` / `CRASH` точечно подкрутить `reachBonus` и `rssScale`.
