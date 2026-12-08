@@ -40,6 +40,10 @@ local laneSide, travelDir, lastS
 local detectedMaxLane = RoadConfig.LANES_PER_SIDE
 local narrowingHoldUntil = 0
 local laneCooldownUntil = {}
+local shoulderScanAt = 0
+local shoulderRayClear = false
+local shoulderBlockedUntil = 0
+local lastShoulderBlockLogAt = -10
 local activePlan = nil
 local planAt, recoverAt, spawnAt = 0, 0, -20
 local stuck, tickAt, uiAt, dailyAt = 0, 0, 0, -30
@@ -293,9 +297,77 @@ local SHOULDER_LANE = RoadConfig.LANES_PER_SIDE + 1
 
 local function getLaneX(side, lane)
     if lane == SHOULDER_LANE then
-        return Road.laneOffset(side, RoadConfig.LANES_PER_SIDE) + side * (RoadConfig.LANE_WIDTH * 0.68)
+        return Road.laneOffset(side, RoadConfig.LANES_PER_SIDE) + side * (RoadConfig.LANE_WIDTH * 0.88)
     end
     return Road.laneOffset(side, math.clamp(lane, 1, RoadConfig.LANES_PER_SIDE))
+end
+
+local function checkShoulderClearByRaycast(s, side, mySpeed, now)
+    if now - shoulderScanAt < 0.08 then
+        return shoulderRayClear and (now >= shoulderBlockedUntil)
+    end
+    shoulderScanAt = now
+
+    local root = State.chassis
+    if not root or not root.Parent then
+        shoulderRayClear = false
+        return false
+    end
+
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.IgnoreWater = true
+    pcall(function() params.RespectCanCollide = true end)
+    local ignoreList = {root.Parent}
+    if player.Character then
+        ignoreList[#ignoreList + 1] = player.Character
+    end
+    params.FilterDescendantsInstances = ignoreList
+
+    local dir = travelDir or 1
+    local shX = getLaneX(side, SHOULDER_LANE)
+    local maxScan = math.clamp(mySpeed * 2.2 + 120, 320, 620)
+    local dists = {12, maxScan * 0.25, maxScan * 0.50, maxScan * 0.75, maxScan}
+    -- Проверяем левый и правый габарит машины на обочине:
+    -- внутренний край ловит блоки дорожных работ у белой линии, внешний — стены туннеля и отбойники.
+    local latOffsets = {shX - side * 2.6, shX + side * 3.8}
+
+    for _, lx in ipairs(latOffsets) do
+        local prevPos = nil
+        for _, d in ipairs(dists) do
+            local cf = Road.surfaceAt(s + dir * d, lx)
+            local pos = cf.Position + cf.UpVector * 2.2
+            if prevPos then
+                local res = workspace:Raycast(prevPos, pos - prevPos, params)
+                if res and res.Instance and res.Instance.CanCollide then
+                    shoulderRayClear = false
+                    shoulderBlockedUntil = now + 1.2
+                    if now - lastShoulderBlockLogAt > 3.0 then
+                        lastShoulderBlockLogAt = now
+                        local pName = res.Instance.Parent and res.Instance.Parent.Name or "nil"
+                        pushDiag(string.format("SHLD_BLOCK wrapS=%.0f dist=%.0f obj=%s.%s",
+                            wrapS(s), d, pName, res.Instance.Name))
+                    end
+                    return false
+                end
+            end
+            prevPos = pos
+        end
+    end
+
+    -- Проверяем, что под обочиной есть твёрдое покрытие (не обрыв/край эстакады)
+    for _, d in ipairs({40, 180}) do
+        local cf = Road.surfaceAt(s + dir * d, shX)
+        local downRes = workspace:Raycast(cf.Position + cf.UpVector * 2.0, -cf.UpVector * 6.0, params)
+        if not downRes then
+            shoulderRayClear = false
+            shoulderBlockedUntil = now + 1.2
+            return false
+        end
+    end
+
+    shoulderRayClear = true
+    return now >= shoulderBlockedUntil
 end
 
 local function calcEdgeGap(side, x, maxUsableLane)
@@ -503,6 +575,9 @@ local function toggleFarm(value)
         detectedMaxLane = RoadConfig.LANES_PER_SIDE
         narrowingHoldUntil = 0
         laneCooldownUntil = {}
+        shoulderScanAt = 0
+        shoulderRayClear = false
+        shoulderBlockedUntil = 0
         stuck, spawnAt = 0, -20
         farmBaseline = tonumber(heat.profile.credits) or 0
         farmStarted, lastConfirmedAt = os.clock(), os.clock()
@@ -794,7 +869,8 @@ local function buildBestPlan(s, x, mySpeed, speedMph, latVelX, curLane, maxUsabl
     local bestScore = -1e9
 
     local shoulderClearAhead = (getSafeMaxLaneAhead(s, mySpeed, 300) == RoadConfig.LANES_PER_SIDE)
-    local shoulderPossible = isAggro and (maxUsableLane == RoadConfig.LANES_PER_SIDE) and shoulderClearAhead and (speedMph <= 135)
+    local shoulderRayOk = shoulderClearAhead and checkShoulderClearByRaycast(s, laneSide, mySpeed, now)
+    local shoulderPossible = isAggro and (maxUsableLane == RoadConfig.LANES_PER_SIDE) and shoulderRayOk and (speedMph <= 155)
     local maxAllowedLane = shoulderPossible and SHOULDER_LANE or maxUsableLane
     local clampedCur = math.clamp(curLane, 1, maxAllowedLane)
     local minL1 = math.max(1, clampedCur - 1)
@@ -1061,7 +1137,8 @@ pilot = function(dt)
 
     local curLane = 1
     local bestDist = math.huge
-    local shoulderAllowedNow = aggressive and (maxUsableLane == RoadConfig.LANES_PER_SIDE) and (speedMph <= 145)
+    local shoulderRayNow = (aggressive and maxUsableLane == RoadConfig.LANES_PER_SIDE) and checkShoulderClearByRaycast(s, laneSide, mySpeed, now) or false
+    local shoulderAllowedNow = aggressive and (maxUsableLane == RoadConfig.LANES_PER_SIDE) and shoulderRayNow and (speedMph <= 165)
     local maxDetectLane = shoulderAllowedNow and SHOULDER_LANE or RoadConfig.LANES_PER_SIDE
     for i = 1, maxDetectLane do
         local d = math.abs(getLaneX(laneSide, i) - x)
