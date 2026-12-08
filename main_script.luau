@@ -325,18 +325,26 @@ local function checkShoulderClearByRaycast(s, side, mySpeed, now)
     params.FilterDescendantsInstances = ignoreList
 
     local dir = travelDir or 1
+    local baseL4 = Road.laneOffset(side, RoadConfig.LANES_PER_SIDE)
+    local laneW = RoadConfig.LANE_WIDTH
     local shX = getLaneX(side, SHOULDER_LANE)
-    local maxScan = math.clamp(mySpeed * 2.2 + 120, 320, 620)
-    local dists = {12, maxScan * 0.25, maxScan * 0.50, maxScan * 0.75, maxScan}
-    -- Проверяем левый и правый габарит машины на обочине:
-    -- внутренний край ловит блоки дорожных работ у белой линии, внешний — стены туннеля и отбойники.
-    local latOffsets = {shX - side * 2.6, shX + side * 3.8}
+    local maxScan = math.clamp(mySpeed * 2.3 + 140, 340, 640)
+    local dists = {-6, 35, 95, 175, maxScan * 0.55, maxScan * 0.78, maxScan}
+    -- 3 линии на высоте бампера (+1.1 стада):
+    -- 1) край белой полосы (0.54*W) — ловит оранжево-белые блоки дорожных работ;
+    -- 2) центр обочины (0.78*W) — ловит конусы/бочки;
+    -- 3) внешний край (0.88*W + 3.8) — ловит стены туннелей и отбойники.
+    local latOffsets = {
+        baseL4 + side * (laneW * 0.54),
+        baseL4 + side * (laneW * 0.78),
+        shX + side * 3.8,
+    }
 
     for _, lx in ipairs(latOffsets) do
         local prevPos = nil
         for _, d in ipairs(dists) do
             local cf = Road.surfaceAt(s + dir * d, lx)
-            local pos = cf.Position + cf.UpVector * 2.2
+            local pos = cf.Position + cf.UpVector * 1.1
             if prevPos then
                 local res = workspace:Raycast(prevPos, pos - prevPos, params)
                 if res and res.Instance and res.Instance.CanCollide then
@@ -944,11 +952,11 @@ local function buildBestPlan(s, x, mySpeed, speedMph, latVelX, curLane, maxUsabl
 
             if allowed then
                 for l1 = minL1, maxL1 do
-                    local laneBuf = extraBuf
-                    if (laneCooldownUntil[l1] or 0) > now and (not activePlan or activePlan.lane1 ~= l1) then
-                        laneBuf = laneBuf + 14
+                    local onCooldown = (laneCooldownUntil[l1] or 0) > now and (l1 ~= clampedCur) and (not activePlan or activePlan.lane1 ~= l1)
+                    local safe, score = false, 0
+                    if not onCooldown then
+                        safe, score = simulateTrajectory(s, x, mySpeed, speedMph, latVelX, l1, decel, isAggro, extraBuf)
                     end
-                    local safe, score = simulateTrajectory(s, x, mySpeed, speedMph, latVelX, l1, decel, isAggro, laneBuf)
                     if safe then
                         foundSafeInTier = true
                         local isShoulder = (l1 == SHOULDER_LANE)
