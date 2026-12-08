@@ -949,11 +949,17 @@ local function buildBestPlan(s, x, mySpeed, speedMph, latVelX, curLane, maxUsabl
         laneOpenDist[l] = fDist
     end
     local curOpenDist = laneOpenDist[math.min(clampedCur, maxUsableLane)] or 0
-    -- Вариант B (2-полосный обход): если впереди помеха и соседняя полоса занята дальше по курсу,
-    -- разрешаем сразу просчитать уход через 2 полосы (curLane ± 2) в пустой коридор на полном газе!
-    if clampedCur ~= SHOULDER_LANE and curOpenDist < (isAggro and 380 or 280) then
+    -- Вариант B (2-полосный обход): разрешаем начинать 2-полосный манёвр только со спокойного курса
+    -- (не в середине другого перестроения и при |latVelX| < 10), чтобы не сцеплять 1->3->4 на latV=28!
+    local allowTwoLane = (clampedCur ~= SHOULDER_LANE) and (not midManeuver)
+        and (math.abs(latVelX) < 10) and (curOpenDist < (isAggro and 380 or 280))
+    if allowTwoLane then
         minL1 = math.min(maxUsableLane, math.max(1, clampedCur - 2))
         maxL1 = math.min(maxUsableLane, clampedCur + 2)
+    elseif activePlan and activePlan.lane1 <= maxUsableLane then
+        -- Если мы уже завершаем начатый 2-полосный манёвр, не отрезаем его цель
+        minL1 = math.min(minL1, activePlan.lane1)
+        maxL1 = math.max(maxL1, activePlan.lane1)
     end
 
     -- Разрешаем обгон по обочине (SHOULDER_LANE) в AGGRESSIVE, только если:
@@ -1079,7 +1085,9 @@ local function buildBestPlan(s, x, mySpeed, speedMph, latVelX, curLane, maxUsabl
         local bestEscapeHitT = 0
         local laneW = RoadConfig.LANE_WIDTH * 0.6
 
-        for l1 = minL1, maxL1 do
+        local escMin = math.min(maxUsableLane, math.max(1, clampedCur - 1))
+        local escMax = math.min(maxUsableLane, clampedCur + 1)
+        for l1 = escMin, escMax do
             local _, _, hitT = simulateTrajectory(s, x, mySpeed, speedMph, latVelX, l1, DECEL_FULL, isAggro, 0)
             local lx = getLaneX(laneSide, l1)
             local frontD = 900
