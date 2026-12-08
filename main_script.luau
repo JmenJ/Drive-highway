@@ -44,6 +44,8 @@ local shoulderScanAt = 0
 local shoulderRayClear = false
 local shoulderBlockedUntil = 0
 local lastShoulderBlockLogAt = -10
+local shoulderEnteredAt = nil
+local shoulderCooldownUntil = 0
 local activePlan = nil
 local planAt, recoverAt, spawnAt = 0, 0, -20
 local stuck, tickAt, uiAt, dailyAt = 0, 0, 0, -30
@@ -329,7 +331,7 @@ local function checkShoulderClearByRaycast(s, side, mySpeed, now)
     local laneW = RoadConfig.LANE_WIDTH
     local shX = getLaneX(side, SHOULDER_LANE)
     local maxScan = math.clamp(mySpeed * 2.3 + 140, 340, 640)
-    local dists = {-6, 35, 95, 175, maxScan * 0.55, maxScan * 0.78, maxScan}
+    local dists = {-6, 25, 65, 115, 175, 250, 340, 440, maxScan}
     -- 3 линии на высоте бампера (+1.1 стада):
     -- 1) край белой полосы (0.54*W) — ловит оранжево-белые блоки дорожных работ;
     -- 2) центр обочины (0.78*W) — ловит конусы/бочки;
@@ -586,6 +588,8 @@ local function toggleFarm(value)
         shoulderScanAt = 0
         shoulderRayClear = false
         shoulderBlockedUntil = 0
+        shoulderEnteredAt = nil
+        shoulderCooldownUntil = 0
         stuck, spawnAt = 0, -20
         farmBaseline = tonumber(heat.profile.credits) or 0
         farmStarted, lastConfirmedAt = os.clock(), os.clock()
@@ -878,10 +882,15 @@ local function buildBestPlan(s, x, mySpeed, speedMph, latVelX, curLane, maxUsabl
 
     local shoulderClearAhead = (getSafeMaxLaneAhead(s, mySpeed, 300) == RoadConfig.LANES_PER_SIDE)
     local shoulderRayOk = shoulderClearAhead and checkShoulderClearByRaycast(s, laneSide, mySpeed, now)
-    local shoulderPossible = isAggro and (maxUsableLane == RoadConfig.LANES_PER_SIDE) and shoulderRayOk and (speedMph <= 155)
-    local maxAllowedLane = shoulderPossible and SHOULDER_LANE or maxUsableLane
-    local clampedCur = math.clamp(curLane, 1, maxAllowedLane)
-    local minL1 = math.max(1, clampedCur - 1)
+    local shoulderTimedOut = shoulderEnteredAt and ((now - shoulderEnteredAt) >= 2.2) or false
+    local shoulderOnCooldown = now < shoulderCooldownUntil
+    local shoulderPossible = isAggro and (maxUsableLane == RoadConfig.LANES_PER_SIDE) and shoulderRayOk
+        and (speedMph <= 155) and (not shoulderTimedOut) and (not shoulderOnCooldown)
+
+    -- Если машина физически на обочине (curLane == 5), сохраняем clampedCur = 5,
+    -- чтобы при закрытии обочины возвращаться плавно в L4 (minL1 = 4), а не прыгать через 2 полосы в L3!
+    local clampedCur = (curLane == SHOULDER_LANE) and SHOULDER_LANE or math.clamp(curLane, 1, maxUsableLane)
+    local minL1 = math.min(maxUsableLane, math.max(1, clampedCur - 1))
     local maxL1 = math.min(maxUsableLane, clampedCur + 1)
 
     local midManeuver = activePlan and math.abs(getLaneX(laneSide, activePlan.lane1) - x) > 2.5
@@ -1150,16 +1159,27 @@ pilot = function(dt)
 
     local curLane = 1
     local bestDist = math.huge
-    local shoulderRayNow = (aggressive and maxUsableLane == RoadConfig.LANES_PER_SIDE) and checkShoulderClearByRaycast(s, laneSide, mySpeed, now) or false
-    local shoulderAllowedNow = aggressive and (maxUsableLane == RoadConfig.LANES_PER_SIDE) and shoulderRayNow and (speedMph <= 165)
-    local maxDetectLane = shoulderAllowedNow and SHOULDER_LANE or RoadConfig.LANES_PER_SIDE
-    for i = 1, maxDetectLane do
+    for i = 1, SHOULDER_LANE do
         local d = math.abs(getLaneX(laneSide, i) - x)
         if d < bestDist then
             bestDist = d
             curLane = i
         end
     end
+
+    if curLane == SHOULDER_LANE then
+        if not shoulderEnteredAt then
+            shoulderEnteredAt = now
+        end
+    elseif shoulderEnteredAt then
+        shoulderEnteredAt = nil
+        shoulderCooldownUntil = now + 3.0
+    end
+
+    local shoulderRayNow = (aggressive and maxUsableLane == RoadConfig.LANES_PER_SIDE) and checkShoulderClearByRaycast(s, laneSide, mySpeed, now) or false
+    local shoulderTimedOutNow = shoulderEnteredAt and ((now - shoulderEnteredAt) >= 2.2) or false
+    local shoulderAllowedNow = aggressive and (maxUsableLane == RoadConfig.LANES_PER_SIDE) and shoulderRayNow
+        and (speedMph <= 165) and (not shoulderTimedOutNow) and (now >= shoulderCooldownUntil)
 
     local throttle, brake, steer, targetLane, planDecel = 0, 0, 0, math.clamp(curLane, 1, maxUsableLane), 0
     local planChangedNow = false
