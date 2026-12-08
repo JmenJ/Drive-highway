@@ -298,46 +298,11 @@ end
 
 local SHOULDER_LANE = RoadConfig.LANES_PER_SIDE + 1
 
-local function getLaneX(side, laneVal)
-    if laneVal >= SHOULDER_LANE - 0.05 then
+local function getLaneX(side, lane)
+    if lane == SHOULDER_LANE then
         return Road.laneOffset(side, RoadConfig.LANES_PER_SIDE) + side * (RoadConfig.LANE_WIDTH * 0.88)
     end
-    local clamped = math.clamp(laneVal, 1, RoadConfig.LANES_PER_SIDE)
-    local base = math.floor(clamped)
-    local frac = clamped - base
-    if frac < 1e-4 or base >= RoadConfig.LANES_PER_SIDE then
-        return Road.laneOffset(side, base)
-    end
-    local xA = Road.laneOffset(side, base)
-    local xB = Road.laneOffset(side, base + 1)
-    return xA + (xB - xA) * frac
-end
-
-local function evalHermite(x0, v0, x1, T, t)
-    if T <= 0.01 or t >= T then
-        return x1, 0
-    end
-    if t <= 0 then
-        return x0, v0
-    end
-    local u = t / T
-    local u2 = u * u
-    local u3 = u2 * u
-    local h00 = 2 * u3 - 3 * u2 + 1
-    local h10 = u3 - 2 * u2 + u
-    local h01 = -2 * u3 + 3 * u2
-    local pos = h00 * x0 + h10 * T * v0 + h01 * x1
-    local vel = ((6 * u2 - 6 * u) * (x0 - x1)) / T + (3 * u2 - 4 * u + 1) * v0
-    return pos, vel
-end
-
-local function getEffectiveDuration(x0, x1, reqT, speedMph, isAggro)
-    local steerScale = math.clamp(1.0 - math.max(0, speedMph - 75) * 0.0040, 0.30, 1.0)
-    local maxLatSpd = (isAggro and 20 or 15) * (0.45 + 0.55 * steerScale)
-    local dist = math.abs(x1 - x0)
-    if dist < 0.5 then return reqT end
-    local minT = (dist * 1.45) / math.max(maxLatSpd, 4)
-    return math.max(reqT, minT)
+    return Road.laneOffset(side, math.clamp(lane, 1, RoadConfig.LANES_PER_SIDE))
 end
 
 local function checkShoulderClearByRaycast(s, side, mySpeed, now)
@@ -580,7 +545,7 @@ local function logCrash(reasonTag, speedBefore, speedAfter)
         local nearStr = f.nearId ~= -1
             and string.format("%d,%+.0f,%+.1f", f.nearId, f.nearDs, f.nearDx)
             or "none"
-        lines[#lines + 1] = string.format("%5d | %6d | %3d | %d->%-3g(%d)    | %+4.1f | %s | %.2f/%.2f | %+.2f | %+5.1f | %-15s | %s",
+        lines[#lines + 1] = string.format("%5d | %6d | %3d | %d->%d(%d)      | %+4.1f | %s | %.2f/%.2f | %+.2f | %+5.1f | %-15s | %s",
             f.step, f.tMs, math.floor(f.mph), f.curLane, f.targetLane, f.maxLane, f.edgeGap,
             decelStr, f.thr, f.brk, f.steer, f.latVel, aheadStr, nearStr)
     end
@@ -643,7 +608,7 @@ local function recover()
     local s, x = Road.nearestS(root.Position, lastS or State.roadDist)
     local side = laneSide or (x >= 0 and 1 or -1)
     local safeLane = math.min(activePlan and activePlan.lane1 or 2, getSafeMaxLaneAhead(s, 0))
-    local cf = Road.surfaceAt(s + (travelDir or 1) * 25, getLaneX(side, math.floor(safeLane + 0.5)))
+    local cf = Road.surfaceAt(s + (travelDir or 1) * 25, Road.laneOffset(side, safeLane))
     if (travelDir or 1) < 0 then cf = cf * CFrame.Angles(0, math.pi, 0) end
     local accepted = Controls.placeAt(cf)
     if accepted then recoverAt, stuck, activePlan = os.clock(), 0, nil end
@@ -700,10 +665,24 @@ local function calcForwardMotion(v0, decel, t)
     return vNow, (v0 + vNow) * 0.5 * t
 end
 
-local function predictStateAt(x0, mySpeed, speedMph, curLatVelX, lane1, decel, isAggro, targetT, maneuverT)
+local function predictStateAt(x0, mySpeed, speedMph, curLatVelX, lane1, decel, isAggro, targetT)
     local x1 = getLaneX(laneSide, lane1)
-    local effT = getEffectiveDuration(x0, x1, maneuverT or 0.85, speedMph, isAggro)
-    local curX = evalHermite(x0, curLatVelX or 0, x1, effT, targetT)
+    local steerScale = getMaxSteerForSpeed(speedMph)
+    local maxLatSpeed = (isAggro and 18 or 14) * (0.45 + 0.55 * steerScale)
+    local latAccel = (isAggro and 42 or 30) * (0.45 + 0.55 * steerScale)
+
+    local curX = x0
+    local simLatV = curLatVelX or 0
+    local dt = 0.05
+    local t = 0
+    while t < targetT do
+        local stepDt = math.min(dt, targetT - t)
+        t = t + stepDt
+        local errX = x1 - curX
+        local desiredLatV = math.clamp(errX * 2.4, -maxLatSpeed, maxLatSpeed)
+        simLatV = simLatV + math.clamp(desiredLatV - simLatV, -latAccel * stepDt, latAccel * stepDt)
+        curX = curX + simLatV * stepDt
+    end
     local vNow = calcForwardMotion(mySpeed, decel, targetT)
     return curX, vNow
 end
@@ -711,21 +690,31 @@ end
 local timeStepsAggro = {0.08, 0.22, 0.40, 0.64, 0.92, 1.25}
 local timeStepsNormal = {0.10, 0.26, 0.50, 0.80, 1.12, 1.45, 1.65}
 
-local function simulateTrajectory(s, x, mySpeed, speedMph, curLatVelX, lane1, decel, isAggro, extraFrontBuf, maneuverT)
+local function simulateTrajectory(s, x, mySpeed, speedMph, curLatVelX, lane1, decel, isAggro, extraFrontBuf)
     local x1 = getLaneX(laneSide, lane1)
-    local effT = getEffectiveDuration(x, x1, maneuverT or 0.85, speedMph, isAggro)
+    local steerScale = getMaxSteerForSpeed(speedMph)
+    local maxLatSpeed = (isAggro and 18 or 14) * (0.45 + 0.55 * steerScale)
+    local latAccel = (isAggro and 42 or 30) * (0.45 + 0.55 * steerScale)
     local steps = isAggro and timeStepsAggro or timeStepsNormal
     local extraBuf = extraFrontBuf or 0
-    local v0Lat = curLatVelX or 0
 
+    local curX = x
+    local simLatV = curLatVelX or 0
+    local prevT = 0
     local minClearance = 1000
-    local minLatGap = 12
     local firstHitT = 99
     local safe = true
 
     for stepIdx = 1, #steps do
         local t = steps[stepIdx]
-        local curX = evalHermite(x, v0Lat, x1, effT, t)
+        local dt = t - prevT
+        prevT = t
+
+        local errX = x1 - curX
+        local desiredLatV = math.clamp(errX * 2.4, -maxLatSpeed, maxLatSpeed)
+        simLatV = simLatV + math.clamp(desiredLatV - simLatV, -latAccel * dt, latAccel * dt)
+        curX = curX + simLatV * dt
+
         local vNow, myDist = calcForwardMotion(mySpeed, decel, t)
 
         for i = 1, recordCount do
@@ -735,8 +724,7 @@ local function simulateTrajectory(s, x, mySpeed, speedMph, curLatVelX, lane1, de
                 local extraW = (car.changing or (tonumber(car.indicator) or 0) ~= 0) and 1.8 or 0
                 local halfLat = carW * 0.5 + 4.9 + extraW
 
-                local latSep = math.abs(car.lateral - curX)
-                if latSep < halfLat then
+                if math.abs(car.lateral - curX) < halfLat then
                     local ds0 = Road.deltaS(s, car.dist) * travelDir
                     local carDir = (tonumber(car.dir) or travelDir) * travelDir
                     local carSpeed = (tonumber(car.speed) or 70) * carDir
@@ -756,14 +744,6 @@ local function simulateTrajectory(s, x, mySpeed, speedMph, curLatVelX, lane1, de
                         if dsT > 0 then
                             minClearance = math.min(minClearance, dsT)
                         end
-                    end
-                elseif latSep < (halfLat + 6) then
-                    local ds0 = Road.deltaS(s, car.dist) * travelDir
-                    local carDir = (tonumber(car.dir) or travelDir) * travelDir
-                    local carSpeed = (tonumber(car.speed) or 70) * carDir
-                    local dsT = ds0 + carSpeed * t - myDist
-                    if dsT >= -22 and dsT <= 35 then
-                        minLatGap = math.min(minLatGap, latSep - halfLat)
                     end
                 end
             end
@@ -821,8 +801,7 @@ local function simulateTrajectory(s, x, mySpeed, speedMph, curLatVelX, lane1, de
         standoffPenalty = (standoffDist - minClearance) * (isAggro and 2.2 or 3.2)
     end
 
-    local latGapBonus = math.min(minLatGap, 6) * 10
-    local score = farClear + math.min(minClearance, 220) * 0.65 + latGapBonus - decel * 12 - standoffPenalty
+    local score = farClear + math.min(minClearance, 220) * 0.65 - decel * 12 - standoffPenalty
     return safe, score, firstHitT, -1
 end
 
@@ -865,7 +844,7 @@ local function logPerf(tag, details, s, x, mph, mySpeed, latVelX, evalDecel)
     lines[#lines + 1] = string.format("PERF #%d | %s | t=%dms step=%d | Event: %s | wrapS=%.0f",
         perfCount, os.date("%H:%M:%S"), tMsNow, stepId, tag, wrapS(s))
     lines[#lines + 1] = string.format("Info: %s | Mode: %s | EvalDecel: %d", details, aggressive and "AGGRESSIVE" or "NORMAL", useDecel)
-    lines[#lines + 1] = string.format("Speed: %d/%d mph | Lane: %d->%g (max %d, gap=%+.1f) | Decel: %d | Steer: %+.2f",
+    lines[#lines + 1] = string.format("Speed: %d/%d mph | Lane: %d->%d (max %d, gap=%+.1f) | Decel: %d | Steer: %+.2f",
         math.floor(mph), targetMph, lastControl.curLane, lastControl.targetLane,
         detectedMaxLane, lastControl.edgeGap, lastControl.decel, lastControl.steer)
     lines[#lines + 1] = "Lanes: " .. table.concat(laneSummaries, " | ")
@@ -963,40 +942,6 @@ local function buildBestPlan(s, x, mySpeed, speedMph, latVelX, curLane, maxUsabl
         end
     end
 
-    -- Frenet Lattice: непрерывная сетка целей с шагом 0.5 полосы (плавные шашки в диагональные зазоры)
-    local candidateLanes = {}
-    local seenLane = {}
-    local function addCand(lv)
-        local key = math.floor(lv * 10 + 0.5)
-        if not seenLane[key] then
-            seenLane[key] = true
-            candidateLanes[#candidateLanes + 1] = lv
-        end
-    end
-
-    if clampedCur == SHOULDER_LANE then
-        addCand(math.min(maxUsableLane, RoadConfig.LANES_PER_SIDE))
-        if canUseShoulder then addCand(SHOULDER_LANE) end
-    else
-        local stepStart = math.max(1.0, clampedCur - 1.0)
-        local stepEnd = math.min(maxUsableLane, clampedCur + 1.0)
-        local lv = stepStart
-        while lv <= stepEnd + 0.01 do
-            addCand(math.floor(lv * 2 + 0.5) * 0.5)
-            lv = lv + 0.5
-        end
-        if canUseShoulder then
-            addCand(SHOULDER_LANE)
-        end
-    end
-
-    -- 3 длительности манёвра: плавная дуга (1.35с), средний обгон (0.85с), резкий уход (0.50с)
-    local durationOptions = {
-        {T = 1.35, pen = 0},
-        {T = 0.85, pen = 28},
-        {T = 0.50, pen = 85},
-    }
-
     local decelTiers = {
         {DECEL_GAS, DECEL_COAST},
         {DECEL_LIGHT},
@@ -1008,6 +953,8 @@ local function buildBestPlan(s, x, mySpeed, speedMph, latVelX, curLane, maxUsabl
         local foundSafeInTier = false
 
         for _, decel in ipairs(tier) do
+            -- Гистерезис на отпускание тормоза: не снижать decel раньше decelHoldSec
+            -- и требовать дополнительный запас дистанции при возврате к более слабому торможению.
             local steppingDown = activePlan and (decel < prevDecel)
             local allowed = true
             local extraBuf = 0
@@ -1020,77 +967,65 @@ local function buildBestPlan(s, x, mySpeed, speedMph, latVelX, curLane, maxUsabl
             end
 
             if allowed then
-                for _, l1 in ipairs(candidateLanes) do
-                    local laneKey = math.floor(l1 * 10 + 0.5)
-                    local activeKey = activePlan and math.floor(activePlan.lane1 * 10 + 0.5) or -1
-                    local isSameTarget = (laneKey == activeKey)
-                    local onCooldown = (laneCooldownUntil[laneKey] or 0) > now and (math.abs(l1 - clampedCur) > 0.25) and (not isSameTarget)
+                for l1 = minL1, maxL1 do
+                    local onCooldown = (laneCooldownUntil[l1] or 0) > now and (l1 ~= clampedCur) and (not activePlan or activePlan.lane1 ~= l1)
                     local shoulderSoftBlock = (l1 == SHOULDER_LANE) and shoulderWantReturn and (decel < DECEL_LIGHT)
-
+                    local safe, score = false, 0
                     if not onCooldown and not shoulderSoftBlock then
-                        local targetX = getLaneX(laneSide, l1)
-                        local distX = math.abs(targetX - x)
-                        local entryBuf = (activePlan and not isSameTarget) and (extraBuf + 5) or extraBuf
-                        local durs = (distX < 2.2) and {{T = 0.85, pen = 0}} or durationOptions
-
-                        for _, durCfg in ipairs(durs) do
-                            local effT = getEffectiveDuration(x, targetX, durCfg.T, speedMph, isAggro)
-                            local safe, score = simulateTrajectory(s, x, mySpeed, speedMph, latVelX, l1, decel, isAggro, entryBuf, effT)
-                            if safe then
-                                foundSafeInTier = true
-                                local isShoulder = (l1 == SHOULDER_LANE)
-                                local isHalfLane = (not isShoulder) and (math.abs(l1 - math.floor(l1 + 0.5)) > 0.1)
-                                local changePenalty = math.abs(l1 - curLane) * (isAggro and 22 or 38)
-                                if isHalfLane then
-                                    changePenalty = changePenalty + 16
-                                end
-                                if isShoulder then
-                                    changePenalty = changePenalty + (shoulderWantReturn and 900 or 480)
-                                elseif isSameTarget then
-                                    local keepBonus = midManeuver and (isAggro and 150 or 180) or (isAggro and 75 or 95)
-                                    if laneAge < laneCommitSec then
-                                        keepBonus = keepBonus + (isAggro and 140 or 170)
-                                    end
-                                    changePenalty = changePenalty - keepBonus
-                                end
-                                local decelKeepBonus = (activePlan and activePlan.decel == decel) and (decel == DECEL_COAST and 12 or 24) or 0
-
-                                local reachBonus = 0
-                                if not isShoulder and math.abs(l1 - clampedCur) > 0.25 and curOpenDist < 260 then
-                                    local stepDir = l1 > clampedCur and 1 or -1
-                                    local bestBeyond = 0
-                                    local probe = math.floor(l1 + (stepDir > 0 and 1 or 0))
-                                    while probe >= 1 and probe <= maxUsableLane do
-                                        bestBeyond = math.max(bestBeyond, laneOpenDist[probe] or 0)
-                                        probe = probe + stepDir
-                                    end
-                                    local gain = bestBeyond - curOpenDist
-                                    if gain > 130 then
-                                        reachBonus = math.min(gain * (isAggro and 0.35 or 0.25), isAggro and 180 or 120)
-                                    end
-                                end
-
-                                local reversingLat = math.abs(latVelX) > 6.5 and ((targetX - x) * latVelX < -1.0)
-                                local revPenalty = reversingLat and (math.abs(latVelX) * 18) or 0
-                                local finalScore = score + decelKeepBonus + reachBonus - changePenalty - revPenalty - durCfg.pen
-                                if finalScore > bestScore then
-                                    bestScore = finalScore
-                                    bestPlan = {
-                                        lane1 = l1,
-                                        targetX = targetX,
-                                        x0 = x,
-                                        latV0 = latVelX,
-                                        duration = effT,
-                                        decel = decel,
-                                        score = finalScore,
-                                        isEscape = false,
-                                        hitT = 99,
-                                        created = now,
-                                        laneChangedAt = isSameTarget and (activePlan.laneChangedAt or now) or now,
-                                        decelChangedAt = (activePlan and activePlan.decel == decel) and (activePlan.decelChangedAt or now) or now,
-                                    }
-                                end
+                        local entryBuf = (activePlan and activePlan.lane1 ~= l1) and (extraBuf + 5) or extraBuf
+                        safe, score = simulateTrajectory(s, x, mySpeed, speedMph, latVelX, l1, decel, isAggro, entryBuf)
+                    end
+                    if safe then
+                        foundSafeInTier = true
+                        local isShoulder = (l1 == SHOULDER_LANE)
+                        local changePenalty = math.abs(l1 - curLane) * (isAggro and 24 or 40)
+                        if isShoulder then
+                            -- Штраф за нахождение на обочине: используется только для обгона и сразу возвращает в L4, когда L4 открыта.
+                            changePenalty = changePenalty + (shoulderWantReturn and 900 or 480)
+                        elseif activePlan and activePlan.lane1 == l1 then
+                            local keepBonus = midManeuver and (isAggro and 160 or 190) or (isAggro and 80 or 100)
+                            if laneAge < laneCommitSec then
+                                keepBonus = keepBonus + (isAggro and 150 or 180)
                             end
+                            changePenalty = changePenalty - keepBonus
+                        end
+                        -- Умеренный бонус за сохранение decel (для COAST всего 12, чтобы d=0 всегда выигрывал на пустой дороге)
+                        local decelKeepBonus = (activePlan and activePlan.decel == decel) and (decel == DECEL_COAST and 12 or 24) or 0
+
+                        -- 2-шаговый стратегический бонус: если за соседней полосой l1 открывается пустая полоса (например L4 из L2),
+                        -- поощряем шаг в сторону l1.
+                        local reachBonus = 0
+                        if not isShoulder and l1 ~= clampedCur and curOpenDist < 260 then
+                            local stepDir = l1 > clampedCur and 1 or -1
+                            local bestBeyond = 0
+                            local probe = l1 + stepDir
+                            while probe >= 1 and probe <= maxUsableLane do
+                                bestBeyond = math.max(bestBeyond, laneOpenDist[probe] or 0)
+                                probe = probe + stepDir
+                            end
+                            local gain = bestBeyond - curOpenDist
+                            if gain > 130 then
+                                reachBonus = math.min(gain * (isAggro and 0.35 or 0.25), isAggro and 180 or 120)
+                            end
+                        end
+
+                        -- Штраф за резкий реверс руля против сильной боковой скорости (предотвращает L1->L3 при latV=-15)
+                        local targetX = getLaneX(laneSide, l1)
+                        local reversingLat = math.abs(latVelX) > 6.5 and ((targetX - x) * latVelX < -1.0)
+                        local revPenalty = reversingLat and (math.abs(latVelX) * 18) or 0
+                        local finalScore = score + decelKeepBonus + reachBonus - changePenalty - revPenalty
+                        if finalScore > bestScore then
+                            bestScore = finalScore
+                            bestPlan = {
+                                lane1 = l1,
+                                decel = decel,
+                                score = finalScore,
+                                isEscape = false,
+                                hitT = 99,
+                                created = now,
+                                laneChangedAt = (activePlan and activePlan.lane1 == l1) and (activePlan.laneChangedAt or now) or now,
+                                decelChangedAt = (activePlan and activePlan.decel == decel) and (activePlan.decelChangedAt or now) or now,
+                            }
                         end
                     end
                 end
@@ -1145,14 +1080,8 @@ local function buildBestPlan(s, x, mySpeed, speedMph, latVelX, curLane, maxUsabl
                 bestEscapeHitT = hitT
             end
         end
-        local escTargetX = getLaneX(laneSide, bestEscapeLane)
-        local escDur = getEffectiveDuration(x, escTargetX, 0.55, speedMph, isAggro)
         bestPlan = {
             lane1 = bestEscapeLane,
-            targetX = escTargetX,
-            x0 = x,
-            latV0 = latVelX,
-            duration = escDur,
             decel = DECEL_FULL,
             score = bestEscapeVal,
             isEscape = true,
@@ -1184,7 +1113,7 @@ local function updateForecasts(now, tMs, curStep, x, mySpeed, latVel, edgeGap, p
         if elapsed >= 0.6 then
             local a3 = fc.act03 or {x = x, v = mySpeed, latV = latVel, gap = edgeGap}
             local line = string.format(
-                "FC t0=%dms step0=%d t=%dms step=%d %d->%g(d=%d tb=%.2f/%.2f %s) | 0.3s: x=%.1f/%.1f v=%.0f/%.0f chg=%s | 0.6s: x=%.1f/%.1f v=%.0f/%.0f gap=%+.1f chg=%s",
+                "FC t0=%dms step0=%d t=%dms step=%d %d->%d(d=%d tb=%.2f/%.2f %s) | 0.3s: x=%.1f/%.1f v=%.0f/%.0f chg=%s | 0.6s: x=%.1f/%.1f v=%.0f/%.0f gap=%+.1f chg=%s",
                 fc.t0Ms, fc.step0, tMs, curStep, fc.curLane0, fc.tgtLane, fc.decel, fc.thr0 or 0, fc.brk0 or 0, fc.reason,
                 fc.pred03x, a3.x, fc.pred03v, a3.v, fc.changed03 and "Y" or "N",
                 fc.pred06x, x, fc.pred06v, mySpeed, edgeGap, fc.changed06 and "Y" or "N"
@@ -1281,8 +1210,7 @@ pilot = function(dt)
         elseif activePlan.lane1 > (shoulderAllowedNow and SHOULDER_LANE or maxUsableLane) then
             replanReason = "lane_closed"
         else
-            local remT = math.max(0.25, (activePlan.duration or 0.85) - (now - (activePlan.created or now)))
-            local stillSafe, curScore, hitT, hitId = simulateTrajectory(s, x, mySpeed, speedMph, latVelX, activePlan.lane1, activePlan.decel, aggressive, 0, remT)
+            local stillSafe, curScore, hitT, hitId = simulateTrajectory(s, x, mySpeed, speedMph, latVelX, activePlan.lane1, activePlan.decel, aggressive, 0)
             oldEvalScore = curScore
             if not stillSafe then
                 if activePlan.isEscape then
@@ -1297,7 +1225,7 @@ pilot = function(dt)
                 else
                     replanReason = "unsafe"
                     unsafeInfo = string.format(" hitId=%d hitT=%.2f", hitId or -1, hitT or 0)
-                    laneCooldownUntil[math.floor(activePlan.lane1 * 10 + 0.5)] = now + 0.35
+                    laneCooldownUntil[activePlan.lane1] = now + 0.35
                 end
             elseif (now - planAt > replanInterval) then
                 replanReason = "interval"
@@ -1312,14 +1240,14 @@ pilot = function(dt)
             local changed = (not oldPlan) or (newPlan.lane1 ~= oldPlan.lane1) or (newPlan.decel ~= oldPlan.decel)
             if changed then
                 planChangedNow = true
-                local oldStr = oldPlan and string.format("L%g(d=%d T=%.2f sc=%.0f)", oldPlan.lane1, oldPlan.decel, oldPlan.duration or 0.85, oldEvalScore) or "none"
-                local newStr = string.format("L%g(d=%d T=%.2f sc=%.0f)", newPlan.lane1, newPlan.decel, newPlan.duration or 0.85, newPlan.score or 0)
+                local oldStr = oldPlan and string.format("L%d(d=%d sc=%.0f)", oldPlan.lane1, oldPlan.decel, oldEvalScore) or "none"
+                local newStr = string.format("L%d(d=%d sc=%.0f)", newPlan.lane1, newPlan.decel, newPlan.score or 0)
                 pushDiag(string.format("PLAN t=%dms step=%d reason=%s%s | %s -> %s | cur=L%d max=%d gap=%+.1f v=%.0f latV=%+.1f",
                     tMs, stepId, replanReason, unsafeInfo, oldStr, newStr, curLane, maxUsableLane, edgeGap, mySpeed, latVel))
 
                 if #pendingForecasts < 6 then
-                    local p3x, p3v = predictStateAt(x, mySpeed, speedMph, latVelX, newPlan.lane1, newPlan.decel, aggressive, 0.3, newPlan.duration)
-                    local p6x, p6v = predictStateAt(x, mySpeed, speedMph, latVelX, newPlan.lane1, newPlan.decel, aggressive, 0.6, newPlan.duration)
+                    local p3x, p3v = predictStateAt(x, mySpeed, speedMph, latVelX, newPlan.lane1, newPlan.decel, aggressive, 0.3)
+                    local p6x, p6v = predictStateAt(x, mySpeed, speedMph, latVelX, newPlan.lane1, newPlan.decel, aggressive, 0.6)
                     local thr0, brk0 = decelToControls(newPlan.decel, State.inStartArea and math.min(targetMph, 45) or targetMph, speedMph)
                     pendingForecasts[#pendingForecasts + 1] = {
                         t0 = now,
@@ -1348,35 +1276,33 @@ pilot = function(dt)
         planDecel = activePlan.decel
         local targetX = getLaneX(laneSide, targetLane)
 
-        -- Слежение за спланированной S-кривой Эрмита (плавный манёвр = мягкий руль, резкий = чёткий уход)
-        local planDur = activePlan.duration or 0.85
-        local planElapsed = math.max(0, now - (activePlan.created or now))
-        local planX0 = activePlan.x0 or x
-        local planLatV0 = activePlan.latV0 or 0
-        local lookDt = math.clamp(planDur * 0.32, 0.18, 0.38)
-        local lookX = evalHermite(planX0, planLatV0, targetX, planDur, planElapsed + lookDt)
-        local nowRefX, nowRefLatVX = evalHermite(planX0, planLatV0, targetX, planDur, planElapsed)
+        local lateralErr = math.abs(targetX - x)
+        local changeBlend = math.clamp((lateralErr - 1.5) / 4.5, 0, 1)
 
-        local sharpness = math.clamp((1.35 - planDur) / 0.85, 0, 1)
-        local aheadDist = math.clamp(mySpeed * (0.62 - 0.22 * sharpness), 32, 220)
+        local cruiseAhead = math.clamp(mySpeed * 0.66, 38, 220)
+        local changeAhead = math.clamp(mySpeed * (aggressive and 0.38 or 0.42), 28, aggressive and 120 or 135)
+        local aheadDist = cruiseAhead + (changeAhead - cruiseAhead) * changeBlend
 
-        local point = Road.pointAt(s + travelDir * aheadDist, lookX)
+        local point = Road.pointAt(s + travelDir * aheadDist, targetX)
         local localPoint = root.CFrame:PointToObjectSpace(point)
-        local steerDiv = 0.44 - 0.10 * sharpness
+        local targetDiv = aggressive and 0.34 or 0.37
+        local steerDiv = 0.44 + (targetDiv - 0.44) * changeBlend
         local rawSteer = math.atan2(localPoint.X, -localPoint.Z) / steerDiv
 
         local maxSteer = getMaxSteerForSpeed(speedMph)
-        local refLatV = nowRefLatVX * travelDir
-        local posErrLat = (nowRefX - x) * travelDir
-        local desiredLatV = math.clamp(refLatV + posErrLat * 1.6, -18, 18)
-        local latAssist = math.clamp((desiredLatV - latVel) * (0.012 + 0.008 * sharpness), -0.24, 0.24) * (0.5 + 0.5 * maxSteer)
+        local latBoost = 0
+        if changeBlend > 0 then
+            local signedErr = (targetX - x) * travelDir
+            local desiredLatV = math.clamp(signedErr * 2.0, -12, 12)
+            latBoost = math.clamp((desiredLatV - latVel) * 0.014, -0.18, 0.18) * changeBlend * (0.5 + 0.5 * maxSteer)
+        end
 
-        local damp = (aggressive and 0.012 or 0.014) * (1 - 0.35 * sharpness)
-        local targetSteer = math.clamp(rawSteer + latAssist - latVel * damp, -maxSteer, maxSteer)
+        local damp = (aggressive and 0.014 or 0.016) * (1 - 0.55 * changeBlend)
+        local targetSteer = math.clamp(rawSteer + latBoost - latVel * damp, -maxSteer, maxSteer)
 
-        -- Плавное ограничение скорости поворота руля (адаптируется к резкости выбранной S-кривой)
-        local isUrgent = activePlan and (activePlan.decel >= DECEL_HARD or activePlan.isEscape or planDur <= 0.55)
-        local maxSteerRate = (isUrgent and 6.8 or (3.0 + 2.2 * sharpness)) * math.clamp(dt or 0.016, 0.005, 0.05)
+        -- Плавное ограничение скорости поворота руля (убирает резкие рывки за 1 кадр)
+        local isUrgent = activePlan and (activePlan.decel >= DECEL_HARD or activePlan.isEscape)
+        local maxSteerRate = (isUrgent and 6.5 or 3.6) * math.clamp(dt or 0.016, 0.005, 0.05)
         steer = prevSteer + math.clamp(targetSteer - prevSteer, -maxSteerRate, maxSteerRate)
         steer = math.clamp(steer, -maxSteer, maxSteer)
         prevSteer = steer
