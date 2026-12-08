@@ -768,7 +768,7 @@ local function simulateTrajectory(s, x, mySpeed, speedMph, curLatVelX, lane1, de
                         else
                             frontBuf = halfLen + (isAggro and 15 or 20) + extraBuf
                         end
-                        local rearBuf = (carSpeed <= vNow) and (halfLen + (isAggro and 6 or 10)) or (halfLen + (isAggro and 15 or 20))
+                        local rearBuf = (vNow > carSpeed + 10) and (halfLen + (isAggro and 4 or 9)) or ((carSpeed <= vNow) and (halfLen + (isAggro and 6 or 10)) or (halfLen + (isAggro and 15 or 20)))
 
                         if dsT >= -rearBuf and dsT <= frontBuf then
                             safe = false
@@ -825,13 +825,27 @@ local function simulateTrajectory(s, x, mySpeed, speedMph, curLatVelX, lane1, de
                 if isLaneChange then
                     local closeK = isAggro and 0.12 or 0.16
                     local closeMargin = math.max(0, mySpeed - carSpeed) * closeK
-                    -- Вариант B: если мы заметно быстрее машины сбоку и уже уходим вперёд от её капота,
-                    -- разрешаем начинать перестроение раньше (к моменту пересечения линии она уже будет далеко сзади).
-                    local pullAway = math.max(0, mySpeed - carSpeed) * (isAggro and 0.15 or 0.08)
-                    local sideRear = math.max(halfLen - 4, halfLen + (isAggro and 9 or 15) + math.max(0, carSpeed - mySpeed) * closeK - pullAway)
                     local aheadPullAway = math.max(0, carSpeed - mySpeed) * (isAggro and 0.14 or 0.08)
                     local sideFront = math.max(halfLen + 6, halfLen + (isAggro and 14 or 24) + extraBuf + closeMargin - aheadPullAway)
-                    if ds0 >= -sideRear and ds0 <= sideFront then
+
+                    local rearBlocked = false
+                    if ds0 <= sideFront then
+                        if mySpeed >= carSpeed and ds0 <= (isAggro and -2 or -6) then
+                            -- Мы быстрее машины сбоку и её центр уже позади нашего:
+                            -- проверяем её позицию в момент пересечения разметки (t=0.22с), а не статично при t=0.
+                            local dsAtCross = ds0 - (mySpeed - carSpeed) * 0.22
+                            local crossRearLim = halfLen + (isAggro and 4 or 9)
+                            if dsAtCross >= -crossRearLim then
+                                rearBlocked = true
+                            end
+                        else
+                            local sideRear = halfLen + (isAggro and 9 or 15) + math.max(0, carSpeed - mySpeed) * closeK
+                            if ds0 >= -sideRear then
+                                rearBlocked = true
+                            end
+                        end
+                    end
+                    if rearBlocked then
                         return false, 0, 0.10, tonumber(car.id) or -1
                     end
                 end
