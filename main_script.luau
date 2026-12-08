@@ -770,8 +770,9 @@ local function simulateTrajectory(s, x, mySpeed, speedMph, curLatVelX, lane1, de
                 local halfLen = (tonumber(car.length) or 20) * 0.5
 
                 if isLaneChange then
-                    local closeMargin = math.max(0, mySpeed - carSpeed) * 0.16
-                    local sideRear = halfLen + (isAggro and 9 or 15) + math.max(0, carSpeed - mySpeed) * 0.16
+                    local closeK = isAggro and 0.12 or 0.16
+                    local closeMargin = math.max(0, mySpeed - carSpeed) * closeK
+                    local sideRear = halfLen + (isAggro and 9 or 15) + math.max(0, carSpeed - mySpeed) * closeK
                     local sideFront = halfLen + (isAggro and 14 or 24) + extraBuf + closeMargin
                     if ds0 >= -sideRear and ds0 <= sideFront then
                         return false, 0, 0.10, tonumber(car.id) or -1
@@ -983,14 +984,21 @@ local function buildBestPlan(s, x, mySpeed, speedMph, latVelX, curLane, maxUsabl
                     if safe then
                         foundSafeInTier = true
                         local isShoulder = (l1 == SHOULDER_LANE)
-                        local changePenalty = math.abs(l1 - curLane) * (isAggro and 24 or 40)
+                        local catchingCar = curOpenDist < (isAggro and 380 or 300)
+                        local baseChgPen = catchingCar and (isAggro and 8 or 20) or (isAggro and 24 or 40)
+                        local changePenalty = math.abs(l1 - curLane) * baseChgPen
                         if isShoulder then
                             -- Штраф за нахождение на обочине: используется только для обгона и сразу возвращает в L4, когда L4 открыта.
                             changePenalty = changePenalty + (shoulderWantReturn and 900 or 480)
                         elseif activePlan and activePlan.lane1 == l1 then
-                            local keepBonus = midManeuver and (isAggro and 160 or 190) or (isAggro and 80 or 100)
-                            if laneAge < laneCommitSec then
-                                keepBonus = keepBonus + (isAggro and 150 or 180)
+                            local keepBonus = 0
+                            if midManeuver then
+                                keepBonus = isAggro and 160 or 190
+                            elseif decel == DECEL_GAS then
+                                keepBonus = catchingCar and (isAggro and 12 or 35) or (isAggro and 80 or 100)
+                            end
+                            if laneAge < laneCommitSec and (midManeuver or decel == DECEL_GAS) then
+                                keepBonus = keepBonus + (isAggro and 140 or 170)
                             end
                             changePenalty = changePenalty - keepBonus
                         end
