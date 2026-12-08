@@ -64,6 +64,7 @@ local DECEL_COAST = 5
 local DECEL_LIGHT = 24
 local DECEL_HARD = 42
 local DECEL_FULL = 58
+local STREAK_FLOOR_MPH = math.max(47, (tonumber(Rules.STREAK_SLOW_MPH) or 44) + 3)
 
 local CAL_STEPS = {
     {name = "COAST", brk = 0.00},
@@ -865,8 +866,15 @@ local function decelToControls(decel, desiredMph, speedMph)
     elseif decel >= DECEL_HARD then
         return 0, 0.85
     elseif decel >= DECEL_LIGHT then
+        -- Защита стрика x100 (>70 км/ч): не душим скорость ниже STREAK_FLOOR_MPH мягким тормозом
+        if speedMph <= STREAK_FLOOR_MPH + 2 then
+            return 0, 0
+        end
         return 0, 0.45
     elseif decel >= DECEL_COAST then
+        if speedMph < STREAK_FLOOR_MPH then
+            return 0.28, 0
+        end
         return 0, 0
     else
         local err = desiredMph - speedMph
@@ -957,18 +965,14 @@ local function buildBestPlan(s, x, mySpeed, speedMph, latVelX, curLane, maxUsabl
             -- Гистерезис на отпускание тормоза: не снижать decel раньше decelHoldSec
             -- и требовать дополнительный запас дистанции при возврате к более слабому торможению.
             local steppingDown = activePlan and (decel < prevDecel)
-            local allowed = true
-            local extraBuf = 0
-            if steppingDown then
-                if decelAge < decelHoldSec then
-                    allowed = false
-                else
-                    extraBuf = isAggro and 10 or 14
-                end
-            end
+            local lowSpeedRelease = speedMph < (STREAK_FLOOR_MPH + 8)
+            local extraBuf = (steppingDown and not lowSpeedRelease) and (isAggro and 10 or 14) or 0
 
-            if allowed then
-                for l1 = minL1, maxL1 do
+            for l1 = minL1, maxL1 do
+                local isSameLane = activePlan and (activePlan.lane1 == l1)
+                -- Разрешаем мгновенный сброс тормоза при перестроении в новую свободную полосу или при приближении к порогу стрика
+                local holdBlocked = steppingDown and (not lowSpeedRelease) and isSameLane and (decelAge < decelHoldSec)
+                if not holdBlocked then
                     local onCooldown = (laneCooldownUntil[l1] or 0) > now and (l1 ~= clampedCur) and (not activePlan or activePlan.lane1 ~= l1)
                     local shoulderSoftBlock = (l1 == SHOULDER_LANE) and shoulderWantReturn and (decel < DECEL_LIGHT)
                     local safe, score = false, 0
@@ -1014,7 +1018,19 @@ local function buildBestPlan(s, x, mySpeed, speedMph, latVelX, curLane, maxUsabl
                         local targetX = getLaneX(laneSide, l1)
                         local reversingLat = math.abs(latVelX) > 6.5 and ((targetX - x) * latVelX < -1.0)
                         local revPenalty = reversingLat and (math.abs(latVelX) * 18) or 0
-                        local finalScore = score + decelKeepBonus + reachBonus - changePenalty - revPenalty
+                        -- Приоритет быстрых полос (L1 ~88 км/ч, L2 ~80 км/ч) над медленной L4 (~64 км/ч < 70 км/ч порога стрика)
+                        local laneSpeedBias = 0
+                        if not isShoulder then
+                            if l1 == 1 then
+                                laneSpeedBias = 35
+                            elseif l1 == 2 then
+                                laneSpeedBias = 20
+                            elseif l1 == RoadConfig.LANES_PER_SIDE then
+                                laneSpeedBias = (speedMph < 65) and -70 or -25
+                            end
+                        end
+
+                        local finalScore = score + decelKeepBonus + reachBonus + laneSpeedBias - changePenalty - revPenalty
                         if finalScore > bestScore then
                             bestScore = finalScore
                             bestPlan = {
