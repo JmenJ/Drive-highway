@@ -38,6 +38,8 @@ local links, buttons = {}, {}
 local previousPilot, pilot
 local laneSide, travelDir, lastS
 local detectedMaxLane = RoadConfig.LANES_PER_SIDE
+local narrowingHoldUntil = 0
+local laneCooldownUntil = {}
 local activePlan = nil
 local planAt, recoverAt, spawnAt = 0, 0, -20
 local stuck, tickAt, uiAt, dailyAt = 0, 0, 0, -30
@@ -243,12 +245,12 @@ local function intervalsOverlap(a1, b1, a2, b2)
     return a1 <= b2 and a2 <= b1
 end
 
-local function getSafeMaxLaneAhead(s, mySpeed)
+local function getSafeMaxLaneAhead(s, mySpeed, extraLookahead)
     local lanes = RoadConfig.LANES_PER_SIDE
     if type(Traffic.CLOSED) ~= "table" then return lanes end
 
     local dir = travelDir or 1
-    local lookahead = math.clamp(mySpeed * 3.2 + (mySpeed * mySpeed) / 180, 520, 1600)
+    local lookahead = math.clamp(mySpeed * 3.2 + (mySpeed * mySpeed) / 180, 520, 1600) + (extraLookahead or 0)
     local len = Traffic.LOOP_LENGTH or 230400
     local lo = Traffic.LOOP_S_LO or -2800
     local hi = lo + len
@@ -291,7 +293,7 @@ local SHOULDER_LANE = RoadConfig.LANES_PER_SIDE + 1
 
 local function getLaneX(side, lane)
     if lane == SHOULDER_LANE then
-        return Road.laneOffset(side, RoadConfig.LANES_PER_SIDE) + side * (RoadConfig.LANE_WIDTH * 0.85)
+        return Road.laneOffset(side, RoadConfig.LANES_PER_SIDE) + side * (RoadConfig.LANE_WIDTH * 0.68)
     end
     return Road.laneOffset(side, math.clamp(lane, 1, RoadConfig.LANES_PER_SIDE))
 end
@@ -499,6 +501,8 @@ local function toggleFarm(value)
         stepId = 0
         startClock = os.clock()
         detectedMaxLane = RoadConfig.LANES_PER_SIDE
+        narrowingHoldUntil = 0
+        laneCooldownUntil = {}
         stuck, spawnAt = 0, -20
         farmBaseline = tonumber(heat.profile.credits) or 0
         farmStarted, lastConfirmedAt = os.clock(), os.clock()
@@ -789,7 +793,8 @@ local function buildBestPlan(s, x, mySpeed, speedMph, latVelX, curLane, maxUsabl
     local bestPlan = nil
     local bestScore = -1e9
 
-    local shoulderPossible = isAggro and (maxUsableLane == RoadConfig.LANES_PER_SIDE)
+    local shoulderClearAhead = (getSafeMaxLaneAhead(s, mySpeed, 300) == RoadConfig.LANES_PER_SIDE)
+    local shoulderPossible = isAggro and (maxUsableLane == RoadConfig.LANES_PER_SIDE) and shoulderClearAhead and (speedMph <= 135)
     local maxAllowedLane = shoulderPossible and SHOULDER_LANE or maxUsableLane
     local clampedCur = math.clamp(curLane, 1, maxAllowedLane)
     local minL1 = math.max(1, clampedCur - 1)
@@ -798,7 +803,8 @@ local function buildBestPlan(s, x, mySpeed, speedMph, latVelX, curLane, maxUsabl
     local midManeuver = activePlan and math.abs(getLaneX(laneSide, activePlan.lane1) - x) > 2.5
     local laneAge = activePlan and (now - (activePlan.laneChangedAt or activePlan.created or now)) or 99
     local decelAge = activePlan and (now - (activePlan.decelChangedAt or activePlan.created or now)) or 99
-    local laneCommitSec = isAggro and 0.25 or 0.35
+    local hardBraking = activePlan and (activePlan.decel >= DECEL_HARD or activePlan.isEscape)
+    local laneCommitSec = hardBraking and 0.55 or (isAggro and 0.28 or 0.38)
     local decelHoldSec = isAggro and 0.24 or 0.32
     local prevDecel = activePlan and activePlan.decel or DECEL_GAS
 
@@ -862,14 +868,18 @@ local function buildBestPlan(s, x, mySpeed, speedMph, latVelX, curLane, maxUsabl
 
             if allowed then
                 for l1 = minL1, maxL1 do
-                    local safe, score = simulateTrajectory(s, x, mySpeed, speedMph, latVelX, l1, decel, isAggro, extraBuf)
+                    local laneBuf = extraBuf
+                    if (laneCooldownUntil[l1] or 0) > now and (not activePlan or activePlan.lane1 ~= l1) then
+                        laneBuf = laneBuf + 14
+                    end
+                    local safe, score = simulateTrajectory(s, x, mySpeed, speedMph, latVelX, l1, decel, isAggro, laneBuf)
                     if safe then
                         foundSafeInTier = true
                         local isShoulder = (l1 == SHOULDER_LANE)
                         local changePenalty = math.abs(l1 - curLane) * (isAggro and 14 or 36)
                         if isShoulder then
                             -- Штраф за нахождение на обочине: используется только для обгона и сразу возвращает в L4, когда L4 открыта.
-                            changePenalty = changePenalty + 340
+                            changePenalty = changePenalty + 480
                         elseif activePlan and activePlan.lane1 == l1 then
                             local keepBonus = midManeuver and (isAggro and 150 or 180) or (isAggro and 45 or 85)
                             if laneAge < laneCommitSec then
@@ -1037,13 +1047,22 @@ pilot = function(dt)
     local latVelX = root.AssemblyLinearVelocity:Dot(roadFrame.RightVector)
     local latVel = latVelX * travelDir
 
-    detectedMaxLane = getSafeMaxLaneAhead(s, mySpeed)
+    local rawMaxLane = getSafeMaxLaneAhead(s, mySpeed, 0)
+    if rawMaxLane < detectedMaxLane then
+        detectedMaxLane = rawMaxLane
+        narrowingHoldUntil = now + 1.5
+    elseif rawMaxLane > detectedMaxLane then
+        if now >= narrowingHoldUntil and getSafeMaxLaneAhead(s, mySpeed, 260) >= rawMaxLane then
+            detectedMaxLane = rawMaxLane
+        end
+    end
     local maxUsableLane = detectedMaxLane
     local edgeGap = calcEdgeGap(laneSide, x, maxUsableLane)
 
     local curLane = 1
     local bestDist = math.huge
-    local maxDetectLane = (aggressive and maxUsableLane == RoadConfig.LANES_PER_SIDE) and SHOULDER_LANE or RoadConfig.LANES_PER_SIDE
+    local shoulderAllowedNow = aggressive and (maxUsableLane == RoadConfig.LANES_PER_SIDE) and (speedMph <= 145)
+    local maxDetectLane = shoulderAllowedNow and SHOULDER_LANE or RoadConfig.LANES_PER_SIDE
     for i = 1, maxDetectLane do
         local d = math.abs(getLaneX(laneSide, i) - x)
         if d < bestDist then
@@ -1072,7 +1091,7 @@ pilot = function(dt)
 
         if not activePlan then
             replanReason = "init"
-        elseif activePlan.lane1 > ((aggressive and maxUsableLane == RoadConfig.LANES_PER_SIDE) and SHOULDER_LANE or maxUsableLane) then
+        elseif activePlan.lane1 > (shoulderAllowedNow and SHOULDER_LANE or maxUsableLane) then
             replanReason = "lane_closed"
         else
             local stillSafe, curScore, hitT, hitId = simulateTrajectory(s, x, mySpeed, speedMph, latVelX, activePlan.lane1, activePlan.decel, aggressive, 0)
@@ -1090,6 +1109,7 @@ pilot = function(dt)
                 else
                     replanReason = "unsafe"
                     unsafeInfo = string.format(" hitId=%d hitT=%.2f", hitId or -1, hitT or 0)
+                    laneCooldownUntil[activePlan.lane1] = now + 0.35
                 end
             elseif (now - planAt > replanInterval) then
                 replanReason = "interval"
@@ -1135,7 +1155,7 @@ pilot = function(dt)
             end
         end
 
-        local maxTargetLane = (aggressive and maxUsableLane == RoadConfig.LANES_PER_SIDE) and SHOULDER_LANE or maxUsableLane
+        local maxTargetLane = shoulderAllowedNow and SHOULDER_LANE or maxUsableLane
         targetLane = math.clamp(activePlan.lane1, 1, maxTargetLane)
         planDecel = activePlan.decel
         local targetX = getLaneX(laneSide, targetLane)
