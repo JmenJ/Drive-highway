@@ -31,6 +31,7 @@ assert(type(Controls.placeAt) == "function" and type(Road.nearestS) == "function
 
 local alive, farming, boost, autoDaily = true, false, true, true
 local aggressive = false
+local shoulderEnabled = true
 local speedSteps = {90, 120, 150, 180, 210, 240}
 local speedIndex = 6
 local targetMph = speedSteps[speedIndex]
@@ -157,8 +158,8 @@ local oldGui = guiParent:FindFirstChild("LunyxDrive")
 if oldGui then oldGui:Destroy() end
 local gui = make("ScreenGui", {Name = "LunyxDrive", ResetOnSpawn = false,
     DisplayOrder = 1000, ZIndexBehavior = Enum.ZIndexBehavior.Sibling}, guiParent)
-local panel = make("Frame", {Size = UDim2.fromOffset(310, 676),
-    Position = UDim2.new(0, 24, 0.5, -338), BackgroundColor3 = Color3.fromRGB(22, 25, 33),
+local panel = make("Frame", {Size = UDim2.fromOffset(310, 712),
+    Position = UDim2.new(0, 24, 0.5, -356), BackgroundColor3 = Color3.fromRGB(22, 25, 33),
     BorderSizePixel = 0, Active = true}, gui)
 make("UICorner", {CornerRadius = UDim.new(0, 10)}, panel)
 local title = make("TextLabel", {Size = UDim2.new(1, -52, 0, 42),
@@ -330,8 +331,8 @@ local function checkShoulderClearByRaycast(s, side, mySpeed, now)
 
     local dir = travelDir or 1
     local shX = getLaneX(side, SHOULDER_LANE)
-    local maxScan = math.clamp(mySpeed * 2.4 + 160, 360, 660)
-    local dists = {-6, 30, 75, 130, 200, 285, 380, 490, maxScan}
+    local maxScan = math.clamp(mySpeed * 3.2 + 220, 500, 850)
+    local dists = {-6, 35, 85, 150, 230, 330, 450, 590, 720, maxScan}
 
     -- Сплошной 3D Blockcast размером с корпус машины (9.5 x 2.4 стада) по дуге обочины:
     -- не имеет слепых щелей между лучами и ловит конусы, блоки дорожных работ, столбы и стены туннелей.
@@ -950,7 +951,7 @@ local function buildBestPlan(s, x, mySpeed, speedMph, latVelX, curLane, maxUsabl
     local shoulderRayOk = shoulderClearAhead and checkShoulderClearByRaycast(s, laneSide, mySpeed, now)
     local shoulderWantReturn = shoulderEnteredAt and ((now - shoulderEnteredAt) >= 1.8) or false
     local shoulderOnCooldown = now < shoulderCooldownUntil
-    local shoulderPhysOk = isAggro and (maxUsableLane == RoadConfig.LANES_PER_SIDE) and shoulderRayOk and (speedMph <= 165)
+    local shoulderPhysOk = shoulderEnabled and isAggro and (maxUsableLane == RoadConfig.LANES_PER_SIDE) and shoulderRayOk and (speedMph <= 165)
     local shoulderCanEnter = shoulderPhysOk and (speedMph <= 155) and (not shoulderOnCooldown)
 
     -- Если машина физически на обочине (curLane == 5), сохраняем clampedCur = 5,
@@ -1265,8 +1266,8 @@ pilot = function(dt)
         shoulderCooldownUntil = now + 3.0
     end
 
-    local shoulderRayNow = (aggressive and maxUsableLane == RoadConfig.LANES_PER_SIDE) and checkShoulderClearByRaycast(s, laneSide, mySpeed, now) or false
-    local shoulderAllowedNow = aggressive and (maxUsableLane == RoadConfig.LANES_PER_SIDE) and shoulderRayNow and (speedMph <= 165)
+    local shoulderRayNow = (shoulderEnabled and aggressive and maxUsableLane == RoadConfig.LANES_PER_SIDE) and checkShoulderClearByRaycast(s, laneSide, mySpeed, now) or false
+    local shoulderAllowedNow = shoulderEnabled and aggressive and (maxUsableLane == RoadConfig.LANES_PER_SIDE) and shoulderRayNow and (speedMph <= 165)
 
     local throttle, brake, steer, targetLane, planDecel = 0, 0, 0, math.clamp(curLane, 1, maxUsableLane), 0
     local planChangedNow = false
@@ -1384,7 +1385,8 @@ pilot = function(dt)
         -- Плавное ограничение скорости поворота руля (убирает резкие рывки за 1 кадр)
         local isEmergency = activePlan and (activePlan.decel >= DECEL_FULL or activePlan.isEscape)
         local isUrgent = activePlan and (activePlan.decel >= DECEL_HARD)
-        local ratePerSec = isEmergency and 16.0 or (isUrgent and 7.5 or 3.8)
+        local reversingSteer = (targetSteer * prevSteer < -0.02) or (lateralErr > 3.0)
+        local ratePerSec = isEmergency and 16.0 or ((isUrgent or reversingSteer) and 10.5 or 3.8)
         local maxSteerRate = ratePerSec * math.clamp(dt or 0.016, 0.005, 0.05)
         steer = prevSteer + math.clamp(targetSteer - prevSteer, -maxSteerRate, maxSteerRate)
         steer = math.clamp(steer, -maxSteer, maxSteer)
@@ -1639,6 +1641,10 @@ local calButton = button("Brake cal: OFF", 13, function()
     calState = nil
     note = calEnabled and "Brake cal armed (needs clear lane)" or "Brake cal cancelled."
 end)
+local shoulderButton = button("Shoulder pass: ON", 14, function()
+    shoulderEnabled = not shoulderEnabled
+    activePlan = nil
+end)
 
 applyAudio()
 toggleFarm(true)
@@ -1781,6 +1787,7 @@ local function step(dt)
         musicVolButton.Text = "Music vol: " .. math.round(musicSteps[musicVolIdx] * 100) .. "%"
         calButton.Text = calEnabled and ("Brake cal: " .. (CAL_STEPS[calIdx] and CAL_STEPS[calIdx].name or "ON")) or "Brake cal: OFF"
         calButton.BackgroundColor3 = calEnabled and Color3.fromRGB(120, 82, 28) or Color3.fromRGB(39, 46, 60)
+        shoulderButton.Text = "Shoulder pass: " .. (shoulderEnabled and "ON" or "OFF")
     end
 end
 
