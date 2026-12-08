@@ -341,7 +341,7 @@ local function checkShoulderClearByRaycast(s, side, mySpeed, now)
     local latOffsets = {
         baseL4 + side * (laneW * 0.54),
         baseL4 + side * (laneW * 0.78),
-        shX + side * 3.8,
+        shX + side * 4.8,
     }
 
     for _, lx in ipairs(latOffsets) do
@@ -734,7 +734,7 @@ local function simulateTrajectory(s, x, mySpeed, speedMph, curLatVelX, lane1, de
                     if not (ds0 < -halfLen and carSpeed <= vNow) then
                         local dsT = ds0 + carSpeed * t - myDist
                         local carInTargetLane = math.abs(car.lateral - x1) < halfLat
-                        local leavingOldCar = (math.abs(x1 - x) > 3.5) and (not carInTargetLane)
+                        local leavingOldCar = (math.abs(x1 - x) > 3.5) and (not carInTargetLane) and (vNow <= carSpeed + 30)
                         local frontBuf
                         if leavingOldCar then
                             -- Уходим из своей полосы в свободную соседнюю: не применяем entryBuf к машине в старой полосе,
