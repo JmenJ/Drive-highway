@@ -51,10 +51,10 @@ local trafficValid = false
 -- Продольные профили (стадов/с²). Откалиброваны под реальный замер (~52 стадов/с² на полном тормозе).
 -- После прогона "Brake cal" обновите значения по CAL_SUM в lunyx_diag.txt.
 local DECEL_GAS = 0
-local DECEL_COAST = 10
+local DECEL_COAST = 5
 local DECEL_LIGHT = 24
 local DECEL_HARD = 42
-local DECEL_FULL = 52
+local DECEL_FULL = 58
 
 local CAL_STEPS = {
     {name = "COAST", brk = 0.00},
@@ -533,18 +533,33 @@ local function getMaxSteerForSpeed(speedMph)
     return math.clamp(1.0 - math.max(0, speedMph - 75) * 0.0040, 0.30, 1.0)
 end
 
+local function getEffectiveDecel(decel, v0)
+    if decel <= 0 then return 0 end
+    if decel == DECEL_COAST then
+        -- По FC-логу (шаг 18355, v=267): чистый накат даёт ~4-6 стадов/с²
+        return 4.5 + math.max(0, v0 - 140) * 0.015
+    end
+    -- По FC-логам полного тормоза: ~43 при v=49, ~52 при v=76, ~73 при v=213..257
+    local fullAtV = math.clamp(46 + math.max(0, v0 - 70) * 0.13, 44, 70)
+    if decel >= DECEL_FULL then
+        return fullAtV
+    end
+    return decel * (fullAtV / DECEL_FULL)
+end
+
 local function calcForwardMotion(v0, decel, t)
     if v0 <= 0 or t <= 0 then
         return 0, 0
     end
-    if decel <= 0 then
+    local effDecel = getEffectiveDecel(decel, v0)
+    if effDecel <= 0 then
         return v0, v0 * t
     end
-    local tStop = v0 / decel
+    local tStop = v0 / effDecel
     if t >= tStop then
         return 0, 0.5 * v0 * tStop
     end
-    local vNow = v0 - decel * t
+    local vNow = v0 - effDecel * t
     return vNow, (v0 + vNow) * 0.5 * t
 end
 
@@ -570,8 +585,8 @@ local function predictStateAt(x0, mySpeed, speedMph, curLatVelX, lane1, decel, i
     return curX, vNow
 end
 
-local timeStepsAggro = {0.08, 0.22, 0.4, 0.62, 0.85, 1.05}
-local timeStepsNormal = {0.1, 0.25, 0.5, 0.8, 1.1, 1.35}
+local timeStepsAggro = {0.08, 0.22, 0.42, 0.68, 0.96, 1.25, 1.50}
+local timeStepsNormal = {0.10, 0.26, 0.50, 0.80, 1.12, 1.45, 1.75}
 
 local function simulateTrajectory(s, x, mySpeed, speedMph, curLatVelX, lane1, decel, isAggro, extraFrontBuf)
     local x1 = Road.laneOffset(laneSide, lane1)
@@ -633,26 +648,51 @@ local function simulateTrajectory(s, x, mySpeed, speedMph, curLatVelX, lane1, de
         end
     end
 
+    -- Проверка бокового слепого пятна при перестроении (убирает L1:OPEN при f=15 рядом)
+    local isLaneChange = math.abs(x1 - x) > 3.5
     local farClear = 900
     local horizon = steps[#steps]
-    local _, finalDist = calcForwardMotion(mySpeed, decel, horizon)
+    local vEnd, finalDist = calcForwardMotion(mySpeed, decel, horizon)
+    local aEmerg = math.clamp(46 + math.max(0, vEnd - 70) * 0.13, 44, 68)
+
     for i = 1, recordCount do
         local car = records[i]
         if car and type(car.lateral) == "number" and type(car.dist) == "number" then
             local carW = tonumber(car.width) or 8.5
-            if math.abs(car.lateral - x1) < (carW * 0.5 + 4.9) then
+            local extraW = (car.changing or (tonumber(car.indicator) or 0) ~= 0) and 1.8 or 0
+            if math.abs(car.lateral - x1) < (carW * 0.5 + 4.9 + extraW) then
                 local ds0 = Road.deltaS(s, car.dist) * travelDir
                 local carDir = (tonumber(car.dir) or travelDir) * travelDir
                 local carSpeed = (tonumber(car.speed) or 70) * carDir
+                local halfLen = (tonumber(car.length) or 20) * 0.5
+
+                if isLaneChange then
+                    local sideRear = halfLen + (isAggro and 10 or 15)
+                    local sideFront = halfLen + (isAggro and 20 or 26)
+                    if ds0 >= -sideRear and ds0 <= sideFront then
+                        return false, 0, 0.10, tonumber(car.id) or -1
+                    end
+                end
+
                 local dsFar = ds0 + carSpeed * horizon - finalDist
                 if dsFar > 0 then
                     farClear = math.min(farClear, dsFar)
+                    -- Аналитическая RSS-проверка тормозного пути после горизонта:
+                    -- если на скорости vEnd мы уже не успеем оттормозиться до carSpeed, план небезопасен.
+                    if vEnd > carSpeed + 4 then
+                        local dv = vEnd - carSpeed
+                        local stopNeed = (dv * dv) / (2 * aEmerg)
+                        local rssBuf = halfLen + (isAggro and 16 or 22) + extraBuf
+                        if dsFar < (rssBuf + stopNeed) then
+                            return false, 0, horizon, tonumber(car.id) or -1
+                        end
+                    end
                 end
             end
         end
     end
 
-    local standoffDist = mySpeed * (isAggro and 0.45 or 0.72) + (isAggro and 20 or 32)
+    local standoffDist = mySpeed * (isAggro and 0.50 or 0.75) + (isAggro and 24 or 34)
     local standoffPenalty = 0
     if decel == DECEL_GAS and minClearance < standoffDist then
         standoffPenalty = (standoffDist - minClearance) * 3.5
@@ -756,6 +796,7 @@ local function buildBestPlan(s, x, mySpeed, speedMph, latVelX, curLane, maxUsabl
         {DECEL_GAS, DECEL_COAST},
         {DECEL_LIGHT},
         {DECEL_HARD},
+        {DECEL_FULL},
     }
 
     for _, tier in ipairs(decelTiers) do
@@ -788,7 +829,11 @@ local function buildBestPlan(s, x, mySpeed, speedMph, latVelX, curLane, maxUsabl
                             end
                             changePenalty = changePenalty - keepBonus
                         end
-                        local finalScore = score - changePenalty
+                        -- Штраф за резкий реверс руля против сильной боковой скорости (предотвращает L1->L3 при latV=-15)
+                        local targetX = Road.laneOffset(laneSide, l1)
+                        local reversingLat = math.abs(latVelX) > 6.5 and ((targetX - x) * latVelX < -1.0)
+                        local revPenalty = reversingLat and (math.abs(latVelX) * 18) or 0
+                        local finalScore = score - changePenalty - revPenalty
                         if finalScore > bestScore then
                             bestScore = finalScore
                             bestPlan = {
@@ -840,6 +885,10 @@ local function buildBestPlan(s, x, mySpeed, speedMph, latVelX, curLane, maxUsabl
             end
             if activePlan and activePlan.lane1 == l1 and hitT > 0.25 then
                 val = val + (laneAge < laneCommitSec and 380 or 220)
+            end
+            -- В аварийном режиме не перекидываем руль через полосу против сильной боковой инерции
+            if math.abs(latVelX) > 6.5 and ((lx - x) * latVelX < -1.0) then
+                val = val - (250 + math.abs(latVelX) * 20)
             end
             if val > bestEscapeVal then
                 bestEscapeVal = val
