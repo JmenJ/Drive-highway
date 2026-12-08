@@ -1,1 +1,1243 @@
+assert(game.PlaceId == 120511086614436, "This script is for DRIVE: Highway.")
+local env = getgenv and getgenv() or _G
+if type(env.LunyxDriveStop) == "function" then env.LunyxDriveStop() end
 
+local Players = game:GetService("Players")
+local RS = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local UIS = game:GetService("UserInputService")
+local SoundService = game:GetService("SoundService")
+local player = Players.LocalPlayer
+local guiParent = player:WaitForChild("PlayerGui")
+local modules = RS:WaitForChild("Modules"):WaitForChild("Game")
+local racer = modules:WaitForChild("Racer")
+local highway = racer:WaitForChild("Highway")
+local shared = RS:WaitForChild("Shared")
+local State = require(shared:WaitForChild("VehicleState"))
+local Rules = require(shared:WaitForChild("ScoreRules"))
+local ServerRules = require(shared:WaitForChild("ServerRules"))
+local Config = require(shared:WaitForChild("Config"))
+local Traffic = require(shared:WaitForChild("Traffic"))
+local Score = require(modules:WaitForChild("Score"):WaitForChild("ScoreClient"))
+local Controls = require(racer:WaitForChild("Input"):WaitForChild("Controls"))
+local Road = require(highway:WaitForChild("Road"))
+local RoadConfig = require(highway:WaitForChild("Config"))
+local Front = require(modules:WaitForChild("UI"):WaitForChild("FrontEndUI"))
+local Daily = require(modules:WaitForChild("Store"):WaitForChild("DailyLoginClient"))
+local heat = Score.streetHeat
+assert(type(heat) == "table" and type(heat.add) == "function", "Score API changed.")
+assert(type(Controls.placeAt) == "function" and type(Road.nearestS) == "function",
+    "Driving API changed.")
+
+local alive, farming, boost, autoDaily = true, false, true, true
+local aggressive = false
+local speedSteps = {90, 120, 150, 180, 210, 240}
+local speedIndex = 1
+local targetMph = speedSteps[speedIndex]
+local links, buttons = {}, {}
+local previousPilot, pilot
+local laneSide, travelDir, lastS
+local detectedMaxLane = RoadConfig.LANES_PER_SIDE
+local activePlan = nil
+local planAt, recoverAt, spawnAt = 0, 0, -20
+local stuck, tickAt, uiAt, dailyAt = 0, 0, 0, -30
+local baseline = tonumber(heat.profile.credits) or 0
+local farmBaseline, farmStarted, lastConfirmedAt = baseline, os.clock(), os.clock()
+local observedCredits = baseline
+local note = "Ready. Enable Auto farm."
+local records, recordCount = {}, 0
+local trafficValid = false
+
+-- Настройки звука
+local worldGroup = SoundService:FindFirstChild("Mix_World")
+local musicGroup = SoundService:FindFirstChild("Music")
+local racerMix = SoundService:FindFirstChild("RacerMix")
+local racerOut = racerMix and (racerMix:FindFirstChild("Out") or racerMix:FindFirstChild("Master"))
+local baseWorldVol = worldGroup and worldGroup.Volume or 0.79
+local baseRacerVol = racerOut and racerOut.Volume or 1.0
+local baseMusicVol = musicGroup and musicGroup.Volume or 1.86
+local worldSteps = {1.0, 0.5, 0.25, 0.1, 0.0}
+local musicSteps = {1.0, 1.5, 2.0, 2.5, 3.0, 0.5, 0.0}
+local worldVolIdx = 1
+local musicVolIdx = 1
+
+local function applyAudio()
+    if worldVolIdx ~= 1 then
+        local mult = worldSteps[worldVolIdx]
+        if racerOut and racerOut.Parent then
+            racerOut.Volume = math.clamp(baseRacerVol * mult, 0, 3)
+        end
+        if worldGroup and worldGroup.Parent then
+            worldGroup.Volume = math.clamp(baseWorldVol * mult, 0, 10)
+        end
+    end
+    if musicVolIdx ~= 1 then
+        local mult = musicSteps[musicVolIdx]
+        if musicGroup and musicGroup.Parent then
+            musicGroup.Volume = math.clamp(baseMusicVol * mult, 0, 10)
+        end
+    end
+end
+
+pcall(function() RunService:UnbindFromRenderStep("LunyxAudioOverride") end)
+RunService:BindToRenderStep("LunyxAudioOverride", Enum.RenderPriority.Last.Value + 10, applyAudio)
+
+local LOG_FILE = "lunyx_crashes.txt"
+local PERF_FILE = "lunyx_perf.txt"
+local DIAG_FILE = "lunyx_diag.txt"
+local telemetry = {}
+local crashHistory = {}
+local perfHistory = {}
+local diagHistory = {}
+local pendingForecasts = {}
+local crashCount = 0
+local perfCount = 0
+local diagCount = 0
+local stepId = 0
+local startClock = os.clock()
+local lastLogSampleAt = 0
+local lastCrashAt = -10
+local lastPerfAt = -10
+local lastSpeedMph = 0
+local slowTimer = 0
+local laneSwitchTimes = {}
+local lastTrackedTargetLane = nil
+local touchConn = nil
+local touchedChassis = nil
+local lastContact = nil
+
+local lastControl = {
+    throttle = 0, brake = 0, steer = 0,
+    targetLane = 1, curLane = 1,
+    latVel = 0, latVelX = 0, x = 0, mySpeed = 0,
+    decel = 0, trafficOk = false, edgeGap = 0
+}
+
+local function connect(signal, fn)
+    local connection = signal:Connect(fn)
+    links[#links + 1] = connection
+    return connection
+end
+local function make(class, properties, parent)
+    local object = Instance.new(class)
+    for key, value in pairs(properties) do object[key] = value end
+    object.Parent = parent
+    return object
+end
+
+local oldGui = guiParent:FindFirstChild("LunyxDrive")
+if oldGui then oldGui:Destroy() end
+local gui = make("ScreenGui", {Name = "LunyxDrive", ResetOnSpawn = false,
+    DisplayOrder = 1000, ZIndexBehavior = Enum.ZIndexBehavior.Sibling}, guiParent)
+local panel = make("Frame", {Size = UDim2.fromOffset(310, 640),
+    Position = UDim2.new(0, 24, 0.5, -320), BackgroundColor3 = Color3.fromRGB(22, 25, 33),
+    BorderSizePixel = 0, Active = true}, gui)
+make("UICorner", {CornerRadius = UDim.new(0, 10)}, panel)
+local title = make("TextLabel", {Size = UDim2.new(1, -52, 0, 42),
+    Position = UDim2.fromOffset(14, 0), Text = "LUNYX / HIGHWAY",
+    Font = Enum.Font.GothamBold, TextSize = 16, TextXAlignment = Enum.TextXAlignment.Left,
+    TextColor3 = Color3.fromRGB(225, 232, 245), BackgroundTransparency = 1, Active = true}, panel)
+local status = make("TextLabel", {Position = UDim2.fromOffset(14, 45),
+    Size = UDim2.fromOffset(282, 106), BackgroundTransparency = 1,
+    TextColor3 = Color3.fromRGB(161, 188, 209), Font = Enum.Font.Code,
+    TextSize = 13, TextXAlignment = Enum.TextXAlignment.Left,
+    TextYAlignment = Enum.TextYAlignment.Top, TextWrapped = true, Text = note}, panel)
+
+local function button(text, row, action)
+    local b = make("TextButton", {Position = UDim2.fromOffset(14, 157 + row * 36),
+        Size = UDim2.fromOffset(282, 30), Text = text, Font = Enum.Font.GothamMedium,
+        TextSize = 13, TextColor3 = Color3.fromRGB(233, 238, 245),
+        BackgroundColor3 = Color3.fromRGB(39, 46, 60), BorderSizePixel = 0}, panel)
+    make("UICorner", {CornerRadius = UDim.new(0, 6)}, b)
+    connect(b.Activated, function()
+        local ok, err = pcall(action)
+        if not ok then note = tostring(err); warn("[Lunyx] " .. note) end
+    end)
+    buttons[#buttons + 1] = b
+    return b
+end
+
+local function writeLogFile(filename, text)
+    local ok = pcall(function()
+        if type(appendfile) == "function" then
+            appendfile(filename, text)
+        elseif type(writefile) == "function" then
+            local existing = ""
+            if type(isfile) == "function" and type(readfile) == "function" and isfile(filename) then
+                existing = readfile(filename)
+            end
+            writefile(filename, existing .. text)
+        end
+    end)
+    return ok
+end
+
+local function pushDiag(line)
+    diagCount = diagCount + 1
+    diagHistory[#diagHistory + 1] = line
+    if #diagHistory > 40 then
+        table.remove(diagHistory, 1)
+    end
+    writeLogFile(DIAG_FILE, line .. "\n")
+end
+
+local function attachTouchListener(root)
+    if touchedChassis == root then return end
+    if touchConn then
+        touchConn:Disconnect()
+        touchConn = nil
+    end
+    touchedChassis = root
+    if not root or not root.Parent then return end
+
+    touchConn = root.Touched:Connect(function(hit)
+        if not hit or not hit.CanCollide then return end
+        if root.Parent and hit:IsDescendantOf(root.Parent) then return end
+        if player.Character and hit:IsDescendantOf(player.Character) then return end
+        if hit:IsA("Terrain") then return end
+        local yDiff = hit.Position.Y - root.Position.Y
+        if yDiff < -1.8 then return end
+
+        local parentName = hit.Parent and hit.Parent.Name or "nil"
+        lastContact = {
+            t = os.clock(),
+            obj = parentName .. "." .. hit.Name,
+            yDiff = yDiff
+        }
+    end)
+end
+
+local function wrapS(s)
+    if type(Traffic.wrap) == "function" then
+        local ok, ws = pcall(Traffic.wrap, s)
+        if ok and type(ws) == "number" then return ws end
+    end
+    if type(Road.wrap) == "function" then
+        local ok, ws = pcall(Road.wrap, s)
+        if ok and type(ws) == "number" then return ws end
+    end
+    local len = Traffic.LOOP_LENGTH or 230400
+    local lo = Traffic.LOOP_S_LO or -2800
+    return ((s - lo) % len) + lo
+end
+
+local function intervalsOverlap(a1, b1, a2, b2)
+    return a1 <= b2 and a2 <= b1
+end
+
+local function getSafeMaxLaneAhead(s, mySpeed)
+    local lanes = RoadConfig.LANES_PER_SIDE
+    if type(Traffic.CLOSED) ~= "table" then return lanes end
+
+    local dir = travelDir or 1
+    local lookahead = math.max(460, mySpeed * 2.5)
+    local len = Traffic.LOOP_LENGTH or 230400
+    local lo = Traffic.LOOP_S_LO or -2800
+    local hi = lo + len
+
+    local ws = wrapS(s)
+    local seg1A, seg1B, seg2A, seg2B
+    if dir >= 0 then
+        local endS = ws + lookahead
+        if endS <= hi then
+            seg1A, seg1B = ws, endS
+        else
+            seg1A, seg1B = ws, hi
+            seg2A, seg2B = lo, endS - len
+        end
+    else
+        local startS = ws - lookahead
+        if startS >= lo then
+            seg1A, seg1B = startS, ws
+        else
+            seg1A, seg1B = lo, ws
+            seg2A, seg2B = startS + len, hi
+        end
+    end
+
+    for _, zone in ipairs(Traffic.CLOSED) do
+        if zone and type(zone.a) == "number" and type(zone.b) == "number" and type(zone.keep) == "number" then
+            local hit = intervalsOverlap(seg1A, seg1B, zone.a, zone.b)
+            if not hit and seg2A then
+                hit = intervalsOverlap(seg2A, seg2B, zone.a, zone.b)
+            end
+            if hit then
+                lanes = math.min(lanes, zone.keep)
+            end
+        end
+    end
+    return math.clamp(lanes, 1, RoadConfig.LANES_PER_SIDE)
+end
+
+local function calcEdgeGap(side, x, maxUsableLane)
+    local outerBorderX = Road.laneOffset(side, maxUsableLane) + side * (RoadConfig.LANE_WIDTH * 0.5)
+    return (outerBorderX - x) * side - 4.0
+end
+
+local function getClosestCarInfo(s, x)
+    if not trafficValid then return nil end
+    local bestDist = 999
+    local info = nil
+    for i = 1, recordCount do
+        local car = records[i]
+        if car and type(car.lateral) == "number" and type(car.dist) == "number" then
+            local ds = Road.deltaS(s, car.dist) * (travelDir or 1)
+            local dx = car.lateral - x
+            local d = math.sqrt(ds * ds + dx * dx)
+            if d < bestDist then
+                bestDist = d
+                info = {
+                    id = tonumber(car.id) or -1,
+                    ds = ds,
+                    dx = dx,
+                    speed = tonumber(car.speed) or -1
+                }
+            end
+        end
+    end
+    return info
+end
+
+local function getAheadCarInfo(s, x)
+    if not trafficValid then return nil end
+    local bestDs = 999
+    local info = nil
+    for i = 1, recordCount do
+        local car = records[i]
+        if car and type(car.lateral) == "number" and type(car.dist) == "number" then
+            local ds = Road.deltaS(s, car.dist) * (travelDir or 1)
+            local dx = car.lateral - x
+            if ds >= -5 and math.abs(dx) <= 8.5 and ds < bestDs then
+                bestDs = ds
+                info = {
+                    id = tonumber(car.id) or -1,
+                    ds = ds,
+                    dx = dx,
+                    speed = tonumber(car.speed) or -1
+                }
+            end
+        end
+    end
+    return info
+end
+
+local function getNearbyCarsSummary(s, x)
+    if not trafficValid then return "traffic_unavailable" end
+    local list = {}
+    for i = 1, recordCount do
+        local car = records[i]
+        if car and type(car.lateral) == "number" and type(car.dist) == "number" then
+            local ds = Road.deltaS(s, car.dist) * (travelDir or 1)
+            local dx = car.lateral - x
+            if ds >= -35 and ds <= 110 and math.abs(dx) <= 45 then
+                list[#list + 1] = string.format("[id=%d L%d ds=%+.0f dx=%+.0f spd=%.0f]",
+                    tonumber(car.id) or -1, tonumber(car.lane) or 0, ds, dx, tonumber(car.speed) or 0)
+            end
+        end
+    end
+    if #list == 0 then return "none" end
+    return table.concat(list, " ")
+end
+
+local function recordTelemetry(s, x, mph, tMs, curStep)
+    local now = os.clock()
+    if now - lastLogSampleAt < 0.1 then return end
+    lastLogSampleAt = now
+
+    local near = getClosestCarInfo(s, x)
+    local ahead = getAheadCarInfo(s, x)
+    telemetry[#telemetry + 1] = {
+        t = now,
+        tMs = tMs,
+        step = curStep,
+        s = s,
+        x = x,
+        mph = mph,
+        curLane = lastControl.curLane,
+        targetLane = lastControl.targetLane,
+        maxLane = detectedMaxLane,
+        edgeGap = lastControl.edgeGap,
+        decel = lastControl.decel,
+        trafficOk = lastControl.trafficOk,
+        steer = lastControl.steer,
+        thr = lastControl.throttle,
+        brk = lastControl.brake,
+        latVel = lastControl.latVel,
+        nearId = near and near.id or -1,
+        nearDs = near and near.ds or 999,
+        nearDx = near and near.dx or 999,
+        nearSpd = near and near.speed or -1,
+        aheadId = ahead and ahead.id or -1,
+        aheadDs = ahead and ahead.ds or 999,
+        aheadDx = ahead and ahead.dx or 999,
+        aheadSpd = ahead and ahead.speed or -1
+    }
+    if #telemetry > 15 then
+        table.remove(telemetry, 1)
+    end
+end
+
+local function logCrash(reasonTag, speedBefore, speedAfter)
+    local now = os.clock()
+    if now - lastCrashAt < 3.0 then return end
+    lastCrashAt = now
+    crashCount = crashCount + 1
+
+    local tMsNow = math.floor((now - startClock) * 1000)
+    local last = telemetry[#telemetry]
+    local cause = reasonTag
+    if last then
+        local nearTraffic = last.trafficOk and (
+            (last.aheadId ~= -1 and last.aheadDs < 38)
+            or (math.abs(last.nearDs) < 38 and math.abs(last.nearDx) < 11)
+        )
+        if not last.trafficOk then
+            cause = "TRAFFIC_DATA_LOST"
+        elseif nearTraffic then
+            if last.curLane ~= last.targetLane then
+                cause = "TRAFFIC_DURING_LANE_CHANGE"
+            else
+                cause = "TRAFFIC_COLLISION"
+            end
+        elseif last.edgeGap < 1.5 then
+            cause = "OUTER_EDGE_OFFSET"
+        elseif math.abs(last.latVel) > 20 then
+            cause = "SPIN_OR_OVERSTEER"
+        end
+    end
+
+    local curS = lastS or State.roadDist or 0
+    local curX = lastControl.x or 0
+    local contactStr = "none"
+    if lastContact and (now - lastContact.t) <= 1.5 then
+        contactStr = string.format("%s (dt=%.2fs y=%.1f)", lastContact.obj, lastContact.t - now, lastContact.yDiff)
+    end
+
+    local lines = {}
+    lines[#lines + 1] = "========================================"
+    lines[#lines + 1] = string.format("CRASH #%d | %s | t=%dms step=%d | Cause: %s | wrapS=%.0f",
+        crashCount, os.date("%H:%M:%S"), tMsNow, stepId, cause, wrapS(curS))
+    lines[#lines + 1] = string.format("Mode: %s | Target: %d mph | Drop: %d -> %d mph",
+        aggressive and "AGGRESSIVE" or "NORMAL", targetMph, math.floor(speedBefore), math.floor(speedAfter))
+    lines[#lines + 1] = "Contact: " .. contactStr
+    lines[#lines + 1] = "Cars around impact: " .. getNearbyCarsSummary(curS, curX)
+    lines[#lines + 1] = "step  | tMs    | mph | lane->tgt(m) | gap  | dec | thr/brk   | str   | latV  | ahead(id,ds,dx) | near(id,ds,dx)"
+
+    local startIdx = math.max(1, #telemetry - 9)
+    for i = startIdx, #telemetry do
+        local f = telemetry[i]
+        local decelStr = f.trafficOk and string.format("%3d", f.decel) or "N/A"
+        local aheadStr = f.aheadId ~= -1
+            and string.format("%d,%+.0f,%+.1f", f.aheadId, f.aheadDs, f.aheadDx)
+            or "none"
+        local nearStr = f.nearId ~= -1
+            and string.format("%d,%+.0f,%+.1f", f.nearId, f.nearDs, f.nearDx)
+            or "none"
+        lines[#lines + 1] = string.format("%5d | %6d | %3d | %d->%d(%d)      | %+4.1f | %s | %.2f/%.2f | %+.2f | %+5.1f | %-15s | %s",
+            f.step, f.tMs, math.floor(f.mph), f.curLane, f.targetLane, f.maxLane, f.edgeGap,
+            decelStr, f.thr, f.brk, f.steer, f.latVel, aheadStr, nearStr)
+    end
+    lines[#lines + 1] = ""
+
+    local block = table.concat(lines, "\n") .. "\n"
+    crashHistory[#crashHistory + 1] = block
+    if #crashHistory > 5 then
+        table.remove(crashHistory, 1)
+    end
+    writeLogFile(LOG_FILE, block)
+    note = "Crash #" .. crashCount .. " logged: " .. cause
+end
+
+local function releasePilot()
+    if Controls.autopilot == pilot then Controls.autopilot = previousPilot end
+    previousPilot = nil
+end
+
+local function toggleFarm(value)
+    farming = value
+    if farming then
+        previousPilot = Controls.autopilot
+        laneSide, travelDir, lastS = nil, nil, nil
+        activePlan = nil
+        telemetry = {}
+        pendingForecasts = {}
+        laneSwitchTimes = {}
+        lastTrackedTargetLane = nil
+        lastContact = nil
+        slowTimer = 0
+        lastSpeedMph = 0
+        trafficValid = false
+        recordCount = 0
+        stepId = 0
+        startClock = os.clock()
+        detectedMaxLane = RoadConfig.LANES_PER_SIDE
+        stuck, spawnAt = 0, -20
+        farmBaseline = tonumber(heat.profile.credits) or 0
+        farmStarted, lastConfirmedAt = os.clock(), os.clock()
+        note = "Starting / selecting an owned car..."
+    else
+        releasePilot()
+        note = "Stopped. Manual driving restored."
+    end
+end
+
+local function recover()
+    local root = State.chassis
+    if not State.active or not root or not root.Parent then return false end
+    local s, x = Road.nearestS(root.Position, lastS or State.roadDist)
+    local side = laneSide or (x >= 0 and 1 or -1)
+    local safeLane = math.min(activePlan and activePlan.lane1 or 2, getSafeMaxLaneAhead(s, 0))
+    local cf = Road.surfaceAt(s + (travelDir or 1) * 25, Road.laneOffset(side, safeLane))
+    if (travelDir or 1) < 0 then cf = cf * CFrame.Angles(0, math.pi, 0) end
+    local accepted = Controls.placeAt(cf)
+    if accepted then recoverAt, stuck, activePlan = os.clock(), 0, nil end
+    return accepted
+end
+
+local function updateTraffic(s)
+    local now = Config.serverTime()
+    local dir = travelDir or 1
+    local range = math.max(950, targetMph * 6)
+    local sMin = dir >= 0 and (s - 240) or (s - range)
+    local sMax = dir >= 0 and (s + range) or (s + 240)
+    local count = Traffic.carsInRange(sMin, sMax, now, records)
+    if type(count) == "number" and count >= 0 and count == count then
+        recordCount = math.floor(count)
+        trafficValid = true
+    else
+        recordCount = 0
+        trafficValid = false
+    end
+end
+
+local function getMaxSteerForSpeed(speedMph)
+    return math.clamp(1.0 - math.max(0, speedMph - 75) * 0.0040, 0.30, 1.0)
+end
+
+local function calcForwardMotion(v0, decel, t)
+    if v0 <= 0 or t <= 0 then
+        return 0, 0
+    end
+    if decel <= 0 then
+        return v0, v0 * t
+    end
+    local tStop = v0 / decel
+    if t >= tStop then
+        return 0, 0.5 * v0 * tStop
+    end
+    local vNow = v0 - decel * t
+    return vNow, (v0 + vNow) * 0.5 * t
+end
+
+local function predictStateAt(x0, mySpeed, speedMph, curLatVelX, lane1, decel, isAggro, targetT)
+    local x1 = Road.laneOffset(laneSide, lane1)
+    local steerScale = getMaxSteerForSpeed(speedMph)
+    local maxLatSpeed = (isAggro and 18 or 14) * (0.45 + 0.55 * steerScale)
+    local latAccel = (isAggro and 42 or 30) * (0.45 + 0.55 * steerScale)
+
+    local curX = x0
+    local simLatV = curLatVelX or 0
+    local dt = 0.05
+    local t = 0
+    while t < targetT do
+        local stepDt = math.min(dt, targetT - t)
+        t = t + stepDt
+        local errX = x1 - curX
+        local desiredLatV = math.clamp(errX * 2.4, -maxLatSpeed, maxLatSpeed)
+        simLatV = simLatV + math.clamp(desiredLatV - simLatV, -latAccel * stepDt, latAccel * stepDt)
+        curX = curX + simLatV * stepDt
+    end
+    local vNow = calcForwardMotion(mySpeed, decel, targetT)
+    return curX, vNow
+end
+
+local timeStepsAggro = {0.08, 0.22, 0.4, 0.62, 0.85, 1.05}
+local timeStepsNormal = {0.1, 0.25, 0.5, 0.8, 1.1, 1.35}
+
+local function simulateTrajectory(s, x, mySpeed, speedMph, curLatVelX, lane1, decel, isAggro)
+    local x1 = Road.laneOffset(laneSide, lane1)
+    local steerScale = getMaxSteerForSpeed(speedMph)
+    local maxLatSpeed = (isAggro and 18 or 14) * (0.45 + 0.55 * steerScale)
+    local latAccel = (isAggro and 42 or 30) * (0.45 + 0.55 * steerScale)
+    local steps = isAggro and timeStepsAggro or timeStepsNormal
+
+    local curX = x
+    local simLatV = curLatVelX or 0
+    local prevT = 0
+    local minClearance = 1000
+    local firstHitT = 99
+    local safe = true
+
+    for stepIdx = 1, #steps do
+        local t = steps[stepIdx]
+        local dt = t - prevT
+        prevT = t
+
+        local errX = x1 - curX
+        local desiredLatV = math.clamp(errX * 2.4, -maxLatSpeed, maxLatSpeed)
+        simLatV = simLatV + math.clamp(desiredLatV - simLatV, -latAccel * dt, latAccel * dt)
+        curX = curX + simLatV * dt
+
+        local vNow, myDist = calcForwardMotion(mySpeed, decel, t)
+
+        for i = 1, recordCount do
+            local car = records[i]
+            if car and type(car.lateral) == "number" and type(car.dist) == "number" then
+                local carW = tonumber(car.width) or 8.5
+                local extraW = (car.changing or (tonumber(car.indicator) or 0) ~= 0) and 1.8 or 0
+                local halfLat = carW * 0.5 + 4.9 + extraW
+
+                if math.abs(car.lateral - curX) < halfLat then
+                    local ds0 = Road.deltaS(s, car.dist) * travelDir
+                    local carDir = (tonumber(car.dir) or travelDir) * travelDir
+                    local carSpeed = (tonumber(car.speed) or 70) * carDir
+                    local halfLen = (tonumber(car.length) or 20) * 0.5
+
+                    if not (ds0 < -halfLen and carSpeed <= vNow) then
+                        local dsT = ds0 + carSpeed * t - myDist
+                        local frontBuf = halfLen + (isAggro and 15 or 20)
+                        local rearBuf = (carSpeed <= vNow) and (halfLen + (isAggro and 6 or 10)) or (halfLen + (isAggro and 15 or 20))
+
+                        if dsT >= -rearBuf and dsT <= frontBuf then
+                            safe = false
+                            if t < firstHitT then firstHitT = t end
+                            return false, 0, firstHitT, tonumber(car.id) or -1
+                        end
+
+                        if dsT > 0 then
+                            minClearance = math.min(minClearance, dsT)
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    local farClear = 900
+    local horizon = steps[#steps]
+    local _, finalDist = calcForwardMotion(mySpeed, decel, horizon)
+    for i = 1, recordCount do
+        local car = records[i]
+        if car and type(car.lateral) == "number" and type(car.dist) == "number" then
+            local carW = tonumber(car.width) or 8.5
+            if math.abs(car.lateral - x1) < (carW * 0.5 + 4.9) then
+                local ds0 = Road.deltaS(s, car.dist) * travelDir
+                local carDir = (tonumber(car.dir) or travelDir) * travelDir
+                local carSpeed = (tonumber(car.speed) or 70) * carDir
+                local dsFar = ds0 + carSpeed * horizon - finalDist
+                if dsFar > 0 then
+                    farClear = math.min(farClear, dsFar)
+                end
+            end
+        end
+    end
+
+    local score = farClear + math.min(minClearance, 220) * 0.65 - decel * 8
+    return safe, score, firstHitT, -1
+end
+
+local function logPerf(tag, details, s, x, mph, mySpeed, latVelX, evalDecel)
+    local now = os.clock()
+    if now - lastPerfAt < 4.0 then return end
+    if not laneSide or not travelDir then return end
+    lastPerfAt = now
+    perfCount = perfCount + 1
+
+    local tMsNow = math.floor((now - startClock) * 1000)
+    local useDecel = (type(evalDecel) == "number" and evalDecel >= 0) and evalDecel or 0
+    local laneSummaries = {}
+    local laneW = RoadConfig.LANE_WIDTH * 0.6
+    for l = 1, RoadConfig.LANES_PER_SIDE do
+        if l > detectedMaxLane then
+            laneSummaries[#laneSummaries + 1] = string.format("L%d:CLOSED", l)
+        elseif not trafficValid then
+            laneSummaries[#laneSummaries + 1] = string.format("L%d:NO_DATA", l)
+        else
+            local lx = Road.laneOffset(laneSide, l)
+            local safe0, score0 = simulateTrajectory(s, x, mySpeed, mph, latVelX, l, useDecel, aggressive)
+            local frontD, rearD = 999, 999
+            for i = 1, recordCount do
+                local car = records[i]
+                if car and type(car.lateral) == "number" and type(car.dist) == "number"
+                    and math.abs(car.lateral - lx) < laneW then
+                    local ds = Road.deltaS(s, car.dist) * travelDir
+                    if ds >= 0 then frontD = math.min(frontD, ds)
+                    else rearD = math.min(rearD, -ds) end
+                end
+            end
+            laneSummaries[#laneSummaries + 1] = string.format("L%d:%s(f=%.0f,r=%.0f,sc=%.0f)",
+                l, safe0 and "OPEN" or "BLOCK", frontD, rearD, score0)
+        end
+    end
+
+    local lines = {}
+    lines[#lines + 1] = "----------------------------------------"
+    lines[#lines + 1] = string.format("PERF #%d | %s | t=%dms step=%d | Event: %s | wrapS=%.0f",
+        perfCount, os.date("%H:%M:%S"), tMsNow, stepId, tag, wrapS(s))
+    lines[#lines + 1] = string.format("Info: %s | Mode: %s | EvalDecel: %d", details, aggressive and "AGGRESSIVE" or "NORMAL", useDecel)
+    lines[#lines + 1] = string.format("Speed: %d/%d mph | Lane: %d->%d (max %d, gap=%+.1f) | Decel: %d | Steer: %+.2f",
+        math.floor(mph), targetMph, lastControl.curLane, lastControl.targetLane,
+        detectedMaxLane, lastControl.edgeGap, lastControl.decel, lastControl.steer)
+    lines[#lines + 1] = "Lanes: " .. table.concat(laneSummaries, " | ")
+    lines[#lines + 1] = ""
+
+    local block = table.concat(lines, "\n") .. "\n"
+    perfHistory[#perfHistory + 1] = block
+    if #perfHistory > 10 then
+        table.remove(perfHistory, 1)
+    end
+    writeLogFile(PERF_FILE, block)
+end
+
+local function buildBestPlan(s, x, mySpeed, speedMph, latVelX, curLane, maxUsableLane, isAggro)
+    local bestPlan = nil
+    local bestScore = -1e9
+
+    local clampedCur = math.clamp(curLane, 1, maxUsableLane)
+    local minL1 = math.max(1, clampedCur - 1)
+    local maxL1 = math.min(maxUsableLane, clampedCur + 1)
+
+    local midManeuver = activePlan and math.abs(Road.laneOffset(laneSide, activePlan.lane1) - x) > 2.5
+
+    local decelOptions = {0, 45, 95}
+    for _, decel in ipairs(decelOptions) do
+        local foundSafeAtThisDecel = false
+
+        for l1 = minL1, maxL1 do
+            local safe, score = simulateTrajectory(s, x, mySpeed, speedMph, latVelX, l1, decel, isAggro)
+            if safe then
+                foundSafeAtThisDecel = true
+                local changePenalty = math.abs(l1 - curLane) * (isAggro and 22 or 40)
+                if activePlan and activePlan.lane1 == l1 then
+                    changePenalty = changePenalty - (midManeuver and 180 or 90)
+                end
+                local finalScore = score - changePenalty
+                if finalScore > bestScore then
+                    bestScore = finalScore
+                    bestPlan = {lane1 = l1, decel = decel, score = finalScore, created = os.clock()}
+                end
+            end
+        end
+
+        if foundSafeAtThisDecel then
+            break
+        end
+    end
+
+    if not bestPlan then
+        local bestEscapeLane = clampedCur
+        local bestEscapeVal = -1e9
+        local laneW = RoadConfig.LANE_WIDTH * 0.6
+
+        for l1 = minL1, maxL1 do
+            local _, _, hitT = simulateTrajectory(s, x, mySpeed, speedMph, latVelX, l1, 120, isAggro)
+            local lx = Road.laneOffset(laneSide, l1)
+            local frontD = 900
+            local sideBlocked = false
+
+            for i = 1, recordCount do
+                local car = records[i]
+                if car and type(car.lateral) == "number" and type(car.dist) == "number"
+                    and math.abs(car.lateral - lx) < laneW then
+                    local ds = Road.deltaS(s, car.dist) * travelDir
+                    if ds >= -10 then frontD = math.min(frontD, ds) end
+                    if ds >= -20 and ds <= 42 then sideBlocked = true end
+                end
+            end
+
+            local val = hitT * 1000 + frontD
+            if l1 ~= curLane and not sideBlocked then
+                val = val + 220
+            end
+            if activePlan and activePlan.lane1 == l1 and hitT > 0.22 then
+                val = val + 80
+            end
+            if val > bestEscapeVal then
+                bestEscapeVal = val
+                bestEscapeLane = l1
+            end
+        end
+        bestPlan = {lane1 = bestEscapeLane, decel = 120, score = bestEscapeVal, created = os.clock()}
+    end
+
+    return bestPlan
+end
+
+local function updateForecasts(now, tMs, curStep, x, mySpeed, latVel, edgeGap, planChangedNow)
+    local i = 1
+    while i <= #pendingForecasts do
+        local fc = pendingForecasts[i]
+        if planChangedNow and fc.step0 ~= curStep then
+            if not fc.done03 then fc.changed03 = true end
+            fc.changed06 = true
+        end
+
+        local elapsed = now - fc.t0
+        if not fc.done03 and elapsed >= 0.3 then
+            fc.done03 = true
+            fc.act03 = {x = x, v = mySpeed, latV = latVel, gap = edgeGap}
+        end
+
+        if elapsed >= 0.6 then
+            local a3 = fc.act03 or {x = x, v = mySpeed, latV = latVel, gap = edgeGap}
+            local line = string.format(
+                "FC t0=%dms step0=%d t=%dms step=%d %d->%d(d=%d %s) | 0.3s: x=%.1f/%.1f v=%.0f/%.0f chg=%s | 0.6s: x=%.1f/%.1f v=%.0f/%.0f gap=%+.1f chg=%s",
+                fc.t0Ms, fc.step0, tMs, curStep, fc.curLane0, fc.tgtLane, fc.decel, fc.reason,
+                fc.pred03x, a3.x, fc.pred03v, a3.v, fc.changed03 and "Y" or "N",
+                fc.pred06x, x, fc.pred06v, mySpeed, edgeGap, fc.changed06 and "Y" or "N"
+            )
+            pushDiag(line)
+            table.remove(pendingForecasts, i)
+        else
+            i = i + 1
+        end
+    end
+end
+
+pilot = function(dt)
+    if not farming then return nil end
+    local root = State.chassis
+    if not State.active or State.inputBlocked or not root or not root.Parent or root.Anchored then
+        return 0, 0, 0
+    end
+
+    attachTouchListener(root)
+    stepId = stepId + 1
+    local now = os.clock()
+    local tMs = math.floor((now - startClock) * 1000)
+
+    local s, x = Road.nearestS(root.Position, lastS or State.roadDist)
+    lastS = s
+    local speedMph = math.abs(tonumber(State.speedMph) or 0)
+
+    local roadFrame = Road.frameAt(s)
+    if not laneSide then
+        laneSide = x >= 0 and 1 or -1
+        travelDir = root.CFrame.LookVector:Dot(roadFrame.LookVector) >= 0 and 1 or -1
+    end
+
+    local forwardVec = roadFrame.LookVector * travelDir
+    local mySpeed = math.max(0, root.AssemblyLinearVelocity:Dot(forwardVec))
+    local latVelX = root.AssemblyLinearVelocity:Dot(roadFrame.RightVector)
+    local latVel = latVelX * travelDir
+
+    detectedMaxLane = getSafeMaxLaneAhead(s, mySpeed)
+    local maxUsableLane = detectedMaxLane
+    local edgeGap = calcEdgeGap(laneSide, x, maxUsableLane)
+
+    local curLane = 1
+    local bestDist = math.huge
+    for i = 1, RoadConfig.LANES_PER_SIDE do
+        local d = math.abs(Road.laneOffset(laneSide, i) - x)
+        if d < bestDist then
+            bestDist = d
+            curLane = i
+        end
+    end
+
+    local throttle, brake, steer, targetLane, planDecel = 0, 0, 0, math.clamp(curLane, 1, maxUsableLane), 0
+    local planChangedNow = false
+
+    if not trafficValid then
+        targetLane = math.clamp(curLane, 1, maxUsableLane)
+        planDecel = -1
+        local targetX = Road.laneOffset(laneSide, targetLane)
+        local point = Road.pointAt(s + travelDir * math.clamp(mySpeed * 0.65, 38, 220), targetX)
+        local localPoint = root.CFrame:PointToObjectSpace(point)
+        steer = math.clamp(math.atan2(localPoint.X, -localPoint.Z) / 0.44, -0.4, 0.4)
+        throttle, brake = 0, 0.5
+    else
+        local replanInterval = aggressive and 0.06 or 0.08
+        local replanReason = nil
+        local oldPlan = activePlan
+        local oldEvalScore = 0
+        local unsafeInfo = ""
+
+        if not activePlan then
+            replanReason = "init"
+        elseif activePlan.lane1 > maxUsableLane then
+            replanReason = "lane_closed"
+        else
+            local stillSafe, curScore, hitT, hitId = simulateTrajectory(s, x, mySpeed, speedMph, latVelX, activePlan.lane1, activePlan.decel, aggressive)
+            oldEvalScore = curScore
+            if not stillSafe then
+                replanReason = "unsafe"
+                unsafeInfo = string.format(" hitId=%d hitT=%.2f", hitId or -1, hitT or 0)
+            elseif (now - planAt > replanInterval) then
+                replanReason = "interval"
+            end
+        end
+
+        if replanReason then
+            local newPlan = buildBestPlan(s, x, mySpeed, speedMph, latVelX, curLane, maxUsableLane, aggressive)
+            activePlan = newPlan
+            planAt = now
+
+            local changed = (not oldPlan) or (newPlan.lane1 ~= oldPlan.lane1) or (newPlan.decel ~= oldPlan.decel)
+            if changed then
+                planChangedNow = true
+                local oldStr = oldPlan and string.format("L%d(d=%d sc=%.0f)", oldPlan.lane1, oldPlan.decel, oldEvalScore) or "none"
+                local newStr = string.format("L%d(d=%d sc=%.0f)", newPlan.lane1, newPlan.decel, newPlan.score or 0)
+                pushDiag(string.format("PLAN t=%dms step=%d reason=%s%s | %s -> %s | cur=L%d max=%d gap=%+.1f v=%.0f latV=%+.1f",
+                    tMs, stepId, replanReason, unsafeInfo, oldStr, newStr, curLane, maxUsableLane, edgeGap, mySpeed, latVel))
+
+                if #pendingForecasts < 6 then
+                    local p3x, p3v = predictStateAt(x, mySpeed, speedMph, latVelX, newPlan.lane1, newPlan.decel, aggressive, 0.3)
+                    local p6x, p6v = predictStateAt(x, mySpeed, speedMph, latVelX, newPlan.lane1, newPlan.decel, aggressive, 0.6)
+                    pendingForecasts[#pendingForecasts + 1] = {
+                        t0 = now,
+                        t0Ms = tMs,
+                        step0 = stepId,
+                        reason = replanReason,
+                        curLane0 = curLane,
+                        tgtLane = newPlan.lane1,
+                        decel = newPlan.decel,
+                        pred03x = p3x,
+                        pred03v = p3v,
+                        pred06x = p6x,
+                        pred06v = p6v,
+                        done03 = false,
+                        changed03 = false,
+                        changed06 = false
+                    }
+                end
+            end
+        end
+
+        targetLane = math.clamp(activePlan.lane1, 1, maxUsableLane)
+        planDecel = activePlan.decel
+        local targetX = Road.laneOffset(laneSide, targetLane)
+
+        local lateralErr = math.abs(targetX - x)
+        local isChanging = lateralErr > 2.2
+
+        local aheadDist
+        if isChanging then
+            aheadDist = math.clamp(mySpeed * (aggressive and 0.34 or 0.38), 26, aggressive and 110 or 125)
+        else
+            aheadDist = math.clamp(mySpeed * 0.66, 38, 220)
+        end
+
+        local point = Road.pointAt(s + travelDir * aheadDist, targetX)
+        local localPoint = root.CFrame:PointToObjectSpace(point)
+        local steerDiv = isChanging and 0.36 or 0.44
+        local rawSteer = math.atan2(localPoint.X, -localPoint.Z) / steerDiv
+
+        local damp
+        if lateralErr > 4.0 then
+            damp = 0.004
+        else
+            damp = aggressive and 0.012 or 0.014
+        end
+        local maxSteer = getMaxSteerForSpeed(speedMph)
+        steer = math.clamp(rawSteer - latVel * damp, -maxSteer, maxSteer)
+
+        local desired = targetMph
+        if State.inStartArea then
+            desired = math.min(desired, 45)
+        end
+
+        if activePlan.decel >= 110 then
+            throttle, brake = 0, 1.0
+        elseif activePlan.decel >= 80 then
+            throttle, brake = 0, 0.85
+        elseif activePlan.decel > 0 then
+            throttle, brake = 0, 0.45
+        else
+            local err = desired - speedMph
+            throttle = math.clamp(0.24 + err * 0.055, 0, 1)
+            if err < -6 then
+                brake = math.clamp((-err - 6) * 0.08, 0, 1)
+            end
+        end
+    end
+
+    lastControl.throttle = throttle
+    lastControl.brake = brake
+    lastControl.steer = steer
+    lastControl.curLane = curLane
+    lastControl.targetLane = targetLane
+    lastControl.latVel = latVel
+    lastControl.latVelX = latVelX
+    lastControl.x = x
+    lastControl.mySpeed = mySpeed
+    lastControl.decel = planDecel
+    lastControl.trafficOk = trafficValid
+    lastControl.edgeGap = edgeGap
+
+    updateForecasts(now, tMs, stepId, x, mySpeed, latVel, edgeGap, planChangedNow)
+
+    if trafficValid and lastTrackedTargetLane and targetLane ~= lastTrackedTargetLane then
+        laneSwitchTimes[#laneSwitchTimes + 1] = now
+        while #laneSwitchTimes > 0 and now - laneSwitchTimes[1] > 1.5 do
+            table.remove(laneSwitchTimes, 1)
+        end
+        if #laneSwitchTimes >= 3 then
+            logPerf("LANE_OSCILLATION", "Switched target lane 3+ times in 1.5s", s, x, speedMph, mySpeed, latVelX, planDecel)
+            laneSwitchTimes = {}
+        end
+    end
+    if trafficValid then
+        lastTrackedTargetLane = targetLane
+    end
+
+    if not trafficValid and speedMph > 40 and not State.inStartArea then
+        logPerf("TRAFFIC_DATA_LOST", "Traffic unavailable, applying fallback brake", s, x, speedMph, mySpeed, latVelX, 0)
+    elseif trafficValid and planDecel > 0 and speedMph > 60 and not State.inStartArea then
+        logPerf("FORCED_BRAKE", "Planner forced decel=" .. tostring(planDecel), s, x, speedMph, mySpeed, latVelX, planDecel)
+    end
+
+    recordTelemetry(s, x, speedMph, tMs, stepId)
+
+    return throttle, brake, steer
+end
+
+local function ensureCar()
+    if os.clock() - spawnAt < 12 then return end
+    spawnAt = os.clock()
+    local api = Front._test
+    if type(api) ~= "table" or type(api.info) ~= "function" then
+        note = "Select a car and press Drive once."
+        return
+    end
+    local info = api.info()
+    if info.busy then return end
+    local owned = {}
+    for token in tostring(info.cars or ""):gmatch("[^,]+") do
+        if not token:find("$", 1, true) then owned[#owned + 1] = token:gsub("%*", "") end
+    end
+    local pick
+    for _, id in ipairs(owned) do
+        if not pick or id == info.pick or id == info.last then pick = id end
+    end
+    if info.mode == "hub" or info.mode == "picker" then
+        if pick then Front.driveCar(pick)
+        elseif info.mode == "hub" then api.play()
+        else note = "Choose your free starter car once." end
+    elseif info.mode == "driving" or info.mode == "legacy" then
+        api.respawn()
+    else
+        note = "Waiting for the game menu: " .. tostring(info.mode)
+    end
+end
+
+local farmButton = button("Auto farm: OFF", 0, function() toggleFarm(not farming) end)
+local boostButton = button("Score boost: ON", 1, function() boost = not boost end)
+local dailyButton = button("Daily reward: AUTO", 2, function() autoDaily = not autoDaily end)
+local speedButton = button("Cruise speed: 90 mph", 3, function()
+    speedIndex = (speedIndex % #speedSteps) + 1
+    targetMph = speedSteps[speedIndex]
+end)
+button("Bank current streak", 4, function() heat.over("garage") end)
+button("Recover to road", 5, function()
+    note = recover() and "Road reset requested." or "Road reset unavailable."
+end)
+button("Claim daily now", 6, function() Daily.claimToday() end)
+local modeButton = button("Drive mode: NORMAL", 7, function()
+    aggressive = not aggressive
+    activePlan = nil
+end)
+local logButton = button("Copy crash log (0)", 8, function()
+    if #crashHistory == 0 then
+        note = "No crashes logged yet."
+        return
+    end
+    local all = table.concat(crashHistory, "\n")
+    if type(setclipboard) == "function" then
+        setclipboard(all)
+        note = "Crash log copied to clipboard."
+    else
+        note = "Saved to " .. LOG_FILE .. " (no clipboard)."
+    end
+end)
+local perfButton = button("Copy perf log (0)", 9, function()
+    if #perfHistory == 0 then
+        note = "No perf issues logged yet."
+        return
+    end
+    local all = table.concat(perfHistory, "\n")
+    if type(setclipboard) == "function" then
+        setclipboard(all)
+        note = "Perf log copied to clipboard."
+    else
+        note = "Saved to " .. PERF_FILE .. " (no clipboard)."
+    end
+end)
+local diagButton = button("Copy diag log (0)", 10, function()
+    if #diagHistory == 0 then
+        note = "No diag entries yet."
+        return
+    end
+    local all = table.concat(diagHistory, "\n")
+    if type(setclipboard) == "function" then
+        setclipboard(all)
+        note = "Diag log copied to clipboard."
+    else
+        note = "Saved to " .. DIAG_FILE .. " (no clipboard)."
+    end
+end)
+local worldVolButton = button("World/Engine vol: 100%", 11, function()
+    worldVolIdx = (worldVolIdx % #worldSteps) + 1
+    local mult = worldSteps[worldVolIdx]
+    if racerOut and racerOut.Parent then
+        racerOut.Volume = math.clamp(baseRacerVol * mult, 0, 3)
+    end
+    if worldGroup and worldGroup.Parent then
+        worldGroup.Volume = math.clamp(baseWorldVol * mult, 0, 10)
+    end
+end)
+local musicVolButton = button("Music vol: 100%", 12, function()
+    musicVolIdx = (musicVolIdx % #musicSteps) + 1
+    local mult = musicSteps[musicVolIdx]
+    if musicGroup and musicGroup.Parent then
+        musicGroup.Volume = math.clamp(baseMusicVol * mult, 0, 10)
+    end
+end)
+
+local close = make("TextButton", {Text = "x", Size = UDim2.fromOffset(32, 32),
+    Position = UDim2.new(1, -38, 0, 5), BackgroundTransparency = 1,
+    TextColor3 = Color3.fromRGB(225, 232, 245), TextSize = 20}, panel)
+
+local function stop()
+    if not alive then return end
+    toggleFarm(false)
+    alive = false
+    pcall(function() RunService:UnbindFromRenderStep("LunyxAudioOverride") end)
+    if racerOut and racerOut.Parent then racerOut.Volume = baseRacerVol end
+    if worldGroup and worldGroup.Parent then worldGroup.Volume = baseWorldVol end
+    if musicGroup and musicGroup.Parent then musicGroup.Volume = baseMusicVol end
+    if touchConn then
+        touchConn:Disconnect()
+        touchConn = nil
+    end
+    for _, connection in ipairs(links) do connection:Disconnect() end
+    gui:Destroy()
+end
+env.LunyxDriveStop = stop
+connect(close.Activated, stop)
+connect(UIS.InputBegan, function(input, processed)
+    if processed then return end
+    if input.KeyCode == Enum.KeyCode.RightControl then panel.Visible = not panel.Visible end
+    if farming and (input.KeyCode == Enum.KeyCode.S or input.KeyCode == Enum.KeyCode.Space) then
+        toggleFarm(false)
+    end
+end)
+
+local dragAt, panelAt
+connect(title.InputBegan, function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 then
+        dragAt, panelAt = input.Position, panel.Position
+    end
+end)
+connect(UIS.InputEnded, function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 then dragAt = nil end
+end)
+connect(UIS.InputChanged, function(input)
+    if dragAt and input.UserInputType == Enum.UserInputType.MouseMovement then
+        local delta = input.Position - dragAt
+        panel.Position = panelAt + UDim2.fromOffset(delta.X, delta.Y)
+    end
+end)
+
+local function step(dt)
+    if not alive then return end
+    local now = os.clock()
+    if farming then
+        Controls.autopilot = pilot
+        if not State.active then
+            ensureCar()
+        elseif State.chassis and State.chassis.Parent then
+            local speed = math.abs(tonumber(State.speedMph) or 0)
+
+            if not State.inputBlocked then
+                local curS = lastS or State.roadDist or 0
+                local ok, err = pcall(updateTraffic, curS)
+                if not ok then
+                    recordCount = 0
+                    trafficValid = false
+                    warn("[Lunyx traffic] " .. tostring(err))
+                end
+            end
+
+            if not State.inputBlocked and now - recoverAt > 3 then
+                if (lastSpeedMph - speed) >= 28 and lastSpeedMph > 35 then
+                    logCrash("SUDDEN_IMPACT", lastSpeedMph, speed)
+                elseif State.overturned and lastSpeedMph > 25 then
+                    logCrash("OVERTURNED", lastSpeedMph, speed)
+                end
+
+                local isHoldingBack = (lastControl.decel > 0) or (not lastControl.trafficOk) or lastControl.throttle < 0.85
+                if not State.inStartArea and isHoldingBack and speed > 15 and speed < targetMph - 35 then
+                    slowTimer = slowTimer + dt
+                    if slowTimer >= 2.5 then
+                        slowTimer = 0
+                        logPerf("SLOW_PACE", "Stuck below target speed for 2.5s",
+                            lastS or State.roadDist or 0, lastControl.x, speed, lastControl.mySpeed, lastControl.latVelX, lastControl.decel)
+                    end
+                else
+                    slowTimer = 0
+                end
+            end
+            lastSpeedMph = speed
+
+            stuck = speed < 3 and not State.inputBlocked and stuck + dt or 0
+            if (stuck > 12 or State.overturned) and now - recoverAt > 10 then recover() end
+            if not note:find("Crash #", 1, true) then
+                note = State.inputBlocked and "Waiting for menu to close..." or "Auto driving"
+            end
+        end
+    end
+
+    tickAt = tickAt + dt
+    if tickAt >= 0.2 then
+        local elapsed = math.min(tickAt, 0.25)
+        tickAt = 0
+        if farming and State.active and State.chassis and not State.inputBlocked then
+            if boost and not State.inStartArea and ServerRules.earnRate() > 0
+                and math.abs(tonumber(State.speedMph) or 0) >= Rules.STREAK_SLOW_MPH then
+                local rawPerSecond = math.min(1500, (Rules.MAX_RAW_PER_SEC or 6000) * 0.25)
+                heat.add(rawPerSecond * elapsed, nil, true, false, false)
+            end
+        end
+    end
+
+    if autoDaily and now - dailyAt > 30 then
+        dailyAt = now
+        if player:GetAttribute("DailyClaimable") == true then Daily.claimToday() end
+    end
+
+    uiAt = uiAt + dt
+    if uiAt >= 0.5 then
+        uiAt = 0
+        local confirmed = tonumber(heat.profile.credits) or 0
+        if confirmed ~= observedCredits then observedCredits, lastConfirmedAt = confirmed, now end
+        local rate = farming and (confirmed - farmBaseline) * 60 / math.max(now - farmStarted, 1) or 0
+        local pending = math.max(0, (heat.balance()) - confirmed)
+        local warning = farming and boost and pending > 100 and now - lastConfirmedAt > 20
+        status.Text = string.format("Server cash: $%d  (+%d)\nPending: $%d | $%d/min\nSpeed: %d mph | Traffic: %d%%\n%s",
+            confirmed, confirmed - baseline, pending, math.floor(rate),
+            math.abs(tonumber(State.speedMph) or 0), math.round(ServerRules.traffic() * 100),
+            warning and "No server payment yet; boost unconfirmed." or note)
+        farmButton.Text = "Auto farm: " .. (farming and "ON" or "OFF")
+        farmButton.BackgroundColor3 = farming and Color3.fromRGB(28, 94, 80) or Color3.fromRGB(39, 46, 60)
+        boostButton.Text = "Score boost: " .. (boost and "ON" or "OFF")
+        dailyButton.Text = "Daily reward: " .. (autoDaily and "AUTO" or "OFF")
+        speedButton.Text = "Cruise speed: " .. targetMph .. " mph"
+        modeButton.Text = "Drive mode: " .. (aggressive and "AGGRESSIVE" or "NORMAL")
+        logButton.Text = "Copy crash log (" .. crashCount .. ")"
+        perfButton.Text = "Copy perf log (" .. perfCount .. ")"
+        diagButton.Text = "Copy diag log (" .. diagCount .. ")"
+        worldVolButton.Text = "World/Engine vol: " .. math.round(worldSteps[worldVolIdx] * 100) .. "%"
+        musicVolButton.Text = "Music vol: " .. math.round(musicSteps[musicVolIdx] * 100) .. "%"
+    end
+end
+
+connect(RunService.Heartbeat, function(dt)
+    local ok, err = pcall(step, dt)
+    if not ok then
+        if farming then toggleFarm(false) end
+        note = "Error: " .. tostring(err)
+        status.Text = note
+        warn("[Lunyx] " .. note)
+    end
+end)
