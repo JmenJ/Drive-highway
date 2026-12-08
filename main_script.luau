@@ -46,6 +46,7 @@ local shoulderBlockedUntil = 0
 local lastShoulderBlockLogAt = -10
 local shoulderEnteredAt = nil
 local shoulderCooldownUntil = 0
+local prevSteer = 0
 local activePlan = nil
 local planAt, recoverAt, spawnAt = 0, 0, -20
 local stuck, tickAt, uiAt, dailyAt = 0, 0, 0, -30
@@ -590,6 +591,7 @@ local function toggleFarm(value)
         shoulderBlockedUntil = 0
         shoulderEnteredAt = nil
         shoulderCooldownUntil = 0
+        prevSteer = 0
         stuck, spawnAt = 0, -20
         farmBaseline = tonumber(heat.profile.credits) or 0
         farmStarted, lastConfirmedAt = os.clock(), os.clock()
@@ -976,12 +978,12 @@ local function buildBestPlan(s, x, mySpeed, speedMph, latVelX, curLane, maxUsabl
                     if safe then
                         foundSafeInTier = true
                         local isShoulder = (l1 == SHOULDER_LANE)
-                        local changePenalty = math.abs(l1 - curLane) * (isAggro and 14 or 36)
+                        local changePenalty = math.abs(l1 - curLane) * (isAggro and 24 or 40)
                         if isShoulder then
                             -- Штраф за нахождение на обочине: используется только для обгона и сразу возвращает в L4, когда L4 открыта.
                             changePenalty = changePenalty + (shoulderWantReturn and 900 or 480)
                         elseif activePlan and activePlan.lane1 == l1 then
-                            local keepBonus = midManeuver and (isAggro and 150 or 180) or (isAggro and 45 or 85)
+                            local keepBonus = midManeuver and (isAggro and 160 or 190) or (isAggro and 80 or 100)
                             if laneAge < laneCommitSec then
                                 keepBonus = keepBonus + (isAggro and 150 or 180)
                             end
@@ -993,7 +995,7 @@ local function buildBestPlan(s, x, mySpeed, speedMph, latVelX, curLane, maxUsabl
                         -- 2-шаговый стратегический бонус: если за соседней полосой l1 открывается пустая полоса (например L4 из L2),
                         -- поощряем шаг в сторону l1.
                         local reachBonus = 0
-                        if not isShoulder and l1 ~= clampedCur then
+                        if not isShoulder and l1 ~= clampedCur and curOpenDist < 260 then
                             local stepDir = l1 > clampedCur and 1 or -1
                             local bestBeyond = 0
                             local probe = l1 + stepDir
@@ -1002,8 +1004,8 @@ local function buildBestPlan(s, x, mySpeed, speedMph, latVelX, curLane, maxUsabl
                                 probe = probe + stepDir
                             end
                             local gain = bestBeyond - curOpenDist
-                            if gain > 90 then
-                                reachBonus = math.min(gain * (isAggro and 0.42 or 0.28), isAggro and 220 or 140)
+                            if gain > 130 then
+                                reachBonus = math.min(gain * (isAggro and 0.35 or 0.25), isAggro and 180 or 120)
                             end
                         end
 
@@ -1197,7 +1199,7 @@ pilot = function(dt)
         steer = math.clamp(math.atan2(localPoint.X, -localPoint.Z) / 0.44, -0.4, 0.4)
         throttle, brake = 0, 0.5
     else
-        local replanInterval = aggressive and 0.06 or 0.08
+        local replanInterval = aggressive and 0.10 or 0.12
         local replanReason = nil
         local oldPlan = activePlan
         local oldEvalScore = 0
@@ -1275,37 +1277,35 @@ pilot = function(dt)
         local targetX = getLaneX(laneSide, targetLane)
 
         local lateralErr = math.abs(targetX - x)
-        local isChanging = lateralErr > 2.2
+        local changeBlend = math.clamp((lateralErr - 1.5) / 4.5, 0, 1)
 
-        local aheadDist
-        if isChanging then
-            aheadDist = math.clamp(mySpeed * (aggressive and 0.34 or 0.38), 26, aggressive and 110 or 125)
-        else
-            aheadDist = math.clamp(mySpeed * 0.66, 38, 220)
-        end
+        local cruiseAhead = math.clamp(mySpeed * 0.66, 38, 220)
+        local changeAhead = math.clamp(mySpeed * (aggressive and 0.38 or 0.42), 28, aggressive and 120 or 135)
+        local aheadDist = cruiseAhead + (changeAhead - cruiseAhead) * changeBlend
 
         local point = Road.pointAt(s + travelDir * aheadDist, targetX)
         local localPoint = root.CFrame:PointToObjectSpace(point)
-        local steerDiv = isChanging and (aggressive and 0.30 or 0.33) or 0.44
+        local targetDiv = aggressive and 0.34 or 0.37
+        local steerDiv = 0.44 + (targetDiv - 0.44) * changeBlend
         local rawSteer = math.atan2(localPoint.X, -localPoint.Z) / steerDiv
 
         local maxSteer = getMaxSteerForSpeed(speedMph)
         local latBoost = 0
-        if isChanging then
-            -- Помощь по боковой скорости: чтобы при перестроении на дуге/высокой скорости машина
-            -- реально выходила на целевую боковую скорость, а не зависала на str=-0.39 (CRASH #1).
+        if changeBlend > 0 then
             local signedErr = (targetX - x) * travelDir
-            local desiredLatV = math.clamp(signedErr * 2.4, -16, 16)
-            latBoost = math.clamp((desiredLatV - latVel) * 0.022, -0.34, 0.34) * (0.5 + 0.5 * maxSteer)
+            local desiredLatV = math.clamp(signedErr * 2.0, -12, 12)
+            latBoost = math.clamp((desiredLatV - latVel) * 0.014, -0.18, 0.18) * changeBlend * (0.5 + 0.5 * maxSteer)
         end
 
-        local damp
-        if lateralErr > 4.0 then
-            damp = 0.004
-        else
-            damp = aggressive and 0.012 or 0.014
-        end
-        steer = math.clamp(rawSteer + latBoost - latVel * damp, -maxSteer, maxSteer)
+        local damp = (aggressive and 0.014 or 0.016) * (1 - 0.55 * changeBlend)
+        local targetSteer = math.clamp(rawSteer + latBoost - latVel * damp, -maxSteer, maxSteer)
+
+        -- Плавное ограничение скорости поворота руля (убирает резкие рывки за 1 кадр)
+        local isUrgent = activePlan and (activePlan.decel >= DECEL_HARD or activePlan.isEscape)
+        local maxSteerRate = (isUrgent and 6.5 or 3.6) * math.clamp(dt or 0.016, 0.005, 0.05)
+        steer = prevSteer + math.clamp(targetSteer - prevSteer, -maxSteerRate, maxSteerRate)
+        steer = math.clamp(steer, -maxSteer, maxSteer)
+        prevSteer = steer
 
         local desired = targetMph
         if State.inStartArea then
