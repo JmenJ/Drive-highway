@@ -48,6 +48,24 @@ local note = "Ready. Enable Auto farm."
 local records, recordCount = {}, 0
 local trafficValid = false
 
+-- Продольные профили (стадов/с²). Откалиброваны под реальный замер (~52 стадов/с² на полном тормозе).
+-- После прогона "Brake cal" обновите значения по CAL_SUM в lunyx_diag.txt.
+local DECEL_GAS = 0
+local DECEL_COAST = 10
+local DECEL_LIGHT = 24
+local DECEL_HARD = 42
+local DECEL_FULL = 52
+
+local CAL_STEPS = {
+    {name = "COAST", brk = 0.00},
+    {name = "BRK45", brk = 0.45},
+    {name = "BRK85", brk = 0.85},
+    {name = "BRK100", brk = 1.00},
+}
+local calEnabled = false
+local calIdx = 1
+local calState = nil -- {lane, t0, v0, lastSampleT, lastV, v03, t03, v06, t06}
+
 -- Настройки звука
 local worldGroup = SoundService:FindFirstChild("Mix_World")
 local musicGroup = SoundService:FindFirstChild("Music")
@@ -129,8 +147,8 @@ local oldGui = guiParent:FindFirstChild("LunyxDrive")
 if oldGui then oldGui:Destroy() end
 local gui = make("ScreenGui", {Name = "LunyxDrive", ResetOnSpawn = false,
     DisplayOrder = 1000, ZIndexBehavior = Enum.ZIndexBehavior.Sibling}, guiParent)
-local panel = make("Frame", {Size = UDim2.fromOffset(310, 640),
-    Position = UDim2.new(0, 24, 0.5, -320), BackgroundColor3 = Color3.fromRGB(22, 25, 33),
+local panel = make("Frame", {Size = UDim2.fromOffset(310, 676),
+    Position = UDim2.new(0, 24, 0.5, -338), BackgroundColor3 = Color3.fromRGB(22, 25, 33),
     BorderSizePixel = 0, Active = true}, gui)
 make("UICorner", {CornerRadius = UDim.new(0, 10)}, panel)
 local title = make("TextLabel", {Size = UDim2.new(1, -52, 0, 42),
@@ -230,7 +248,7 @@ local function getSafeMaxLaneAhead(s, mySpeed)
     if type(Traffic.CLOSED) ~= "table" then return lanes end
 
     local dir = travelDir or 1
-    local lookahead = math.max(460, mySpeed * 2.5)
+    local lookahead = math.clamp(mySpeed * 3.2 + (mySpeed * mySpeed) / 180, 520, 1600)
     local len = Traffic.LOOP_LENGTH or 230400
     local lo = Traffic.LOOP_S_LO or -2800
     local hi = lo + len
@@ -459,6 +477,7 @@ local function toggleFarm(value)
         previousPilot = Controls.autopilot
         laneSide, travelDir, lastS = nil, nil, nil
         activePlan = nil
+        calState = nil
         telemetry = {}
         pendingForecasts = {}
         laneSwitchTimes = {}
@@ -554,12 +573,13 @@ end
 local timeStepsAggro = {0.08, 0.22, 0.4, 0.62, 0.85, 1.05}
 local timeStepsNormal = {0.1, 0.25, 0.5, 0.8, 1.1, 1.35}
 
-local function simulateTrajectory(s, x, mySpeed, speedMph, curLatVelX, lane1, decel, isAggro)
+local function simulateTrajectory(s, x, mySpeed, speedMph, curLatVelX, lane1, decel, isAggro, extraFrontBuf)
     local x1 = Road.laneOffset(laneSide, lane1)
     local steerScale = getMaxSteerForSpeed(speedMph)
     local maxLatSpeed = (isAggro and 18 or 14) * (0.45 + 0.55 * steerScale)
     local latAccel = (isAggro and 42 or 30) * (0.45 + 0.55 * steerScale)
     local steps = isAggro and timeStepsAggro or timeStepsNormal
+    local extraBuf = extraFrontBuf or 0
 
     local curX = x
     local simLatV = curLatVelX or 0
@@ -595,7 +615,7 @@ local function simulateTrajectory(s, x, mySpeed, speedMph, curLatVelX, lane1, de
 
                     if not (ds0 < -halfLen and carSpeed <= vNow) then
                         local dsT = ds0 + carSpeed * t - myDist
-                        local frontBuf = halfLen + (isAggro and 15 or 20)
+                        local frontBuf = halfLen + (isAggro and 15 or 20) + extraBuf
                         local rearBuf = (carSpeed <= vNow) and (halfLen + (isAggro and 6 or 10)) or (halfLen + (isAggro and 15 or 20))
 
                         if dsT >= -rearBuf and dsT <= frontBuf then
@@ -632,7 +652,13 @@ local function simulateTrajectory(s, x, mySpeed, speedMph, curLatVelX, lane1, de
         end
     end
 
-    local score = farClear + math.min(minClearance, 220) * 0.65 - decel * 8
+    local standoffDist = mySpeed * (isAggro and 0.45 or 0.72) + (isAggro and 20 or 32)
+    local standoffPenalty = 0
+    if decel == DECEL_GAS and minClearance < standoffDist then
+        standoffPenalty = (standoffDist - minClearance) * 3.5
+    end
+
+    local score = farClear + math.min(minClearance, 220) * 0.65 - decel * 8 - standoffPenalty
     return safe, score, firstHitT, -1
 end
 
@@ -689,7 +715,27 @@ local function logPerf(tag, details, s, x, mph, mySpeed, latVelX, evalDecel)
     writeLogFile(PERF_FILE, block)
 end
 
-local function buildBestPlan(s, x, mySpeed, speedMph, latVelX, curLane, maxUsableLane, isAggro)
+local function decelToControls(decel, desiredMph, speedMph)
+    if decel >= DECEL_FULL then
+        return 0, 1.0
+    elseif decel >= DECEL_HARD then
+        return 0, 0.85
+    elseif decel >= DECEL_LIGHT then
+        return 0, 0.45
+    elseif decel >= DECEL_COAST then
+        return 0, 0
+    else
+        local err = desiredMph - speedMph
+        local thr = math.clamp(0.24 + err * 0.055, 0, 1)
+        local brk = 0
+        if err < -6 then
+            brk = math.clamp((-err - 6) * 0.08, 0, 1)
+        end
+        return thr, brk
+    end
+end
+
+local function buildBestPlan(s, x, mySpeed, speedMph, latVelX, curLane, maxUsableLane, isAggro, now)
     local bestPlan = nil
     local bestScore = -1e9
 
@@ -698,28 +744,70 @@ local function buildBestPlan(s, x, mySpeed, speedMph, latVelX, curLane, maxUsabl
     local maxL1 = math.min(maxUsableLane, clampedCur + 1)
 
     local midManeuver = activePlan and math.abs(Road.laneOffset(laneSide, activePlan.lane1) - x) > 2.5
+    local laneAge = activePlan and (now - (activePlan.laneChangedAt or activePlan.created or now)) or 99
+    local decelAge = activePlan and (now - (activePlan.decelChangedAt or activePlan.created or now)) or 99
+    local laneCommitSec = isAggro and 0.25 or 0.35
+    local decelHoldSec = isAggro and 0.24 or 0.32
+    local prevDecel = activePlan and activePlan.decel or DECEL_GAS
 
-    local decelOptions = {0, 45, 95}
-    for _, decel in ipairs(decelOptions) do
-        local foundSafeAtThisDecel = false
+    -- Первый эшелон: газ и накат оцениваются вместе, чтобы при сближении машина могла
+    -- отпустить газ и откатиться назад вместо прилипания к бамперу.
+    local decelTiers = {
+        {DECEL_GAS, DECEL_COAST},
+        {DECEL_LIGHT},
+        {DECEL_HARD},
+    }
 
-        for l1 = minL1, maxL1 do
-            local safe, score = simulateTrajectory(s, x, mySpeed, speedMph, latVelX, l1, decel, isAggro)
-            if safe then
-                foundSafeAtThisDecel = true
-                local changePenalty = math.abs(l1 - curLane) * (isAggro and 22 or 40)
-                if activePlan and activePlan.lane1 == l1 then
-                    changePenalty = changePenalty - (midManeuver and 180 or 90)
+    for _, tier in ipairs(decelTiers) do
+        local foundSafeInTier = false
+
+        for _, decel in ipairs(tier) do
+            -- Гистерезис на отпускание тормоза: не снижать decel раньше decelHoldSec
+            -- и требовать дополнительный запас дистанции при возврате к более слабому торможению.
+            local steppingDown = activePlan and (decel < prevDecel)
+            local allowed = true
+            local extraBuf = 0
+            if steppingDown then
+                if decelAge < decelHoldSec then
+                    allowed = false
+                else
+                    extraBuf = isAggro and 10 or 14
                 end
-                local finalScore = score - changePenalty
-                if finalScore > bestScore then
-                    bestScore = finalScore
-                    bestPlan = {lane1 = l1, decel = decel, score = finalScore, created = os.clock()}
+            end
+
+            if allowed then
+                for l1 = minL1, maxL1 do
+                    local safe, score = simulateTrajectory(s, x, mySpeed, speedMph, latVelX, l1, decel, isAggro, extraBuf)
+                    if safe then
+                        foundSafeInTier = true
+                        local changePenalty = math.abs(l1 - curLane) * (isAggro and 22 or 40)
+                        if activePlan and activePlan.lane1 == l1 then
+                            local keepBonus = midManeuver and 180 or 90
+                            if laneAge < laneCommitSec then
+                                keepBonus = keepBonus + 180
+                            end
+                            changePenalty = changePenalty - keepBonus
+                        end
+                        local finalScore = score - changePenalty
+                        if finalScore > bestScore then
+                            bestScore = finalScore
+                            bestPlan = {
+                                lane1 = l1,
+                                decel = decel,
+                                score = finalScore,
+                                isEscape = false,
+                                hitT = 99,
+                                created = now,
+                                laneChangedAt = (activePlan and activePlan.lane1 == l1) and (activePlan.laneChangedAt or now) or now,
+                                decelChangedAt = (activePlan and activePlan.decel == decel) and (activePlan.decelChangedAt or now) or now,
+                            }
+                        end
+                    end
                 end
             end
         end
 
-        if foundSafeAtThisDecel then
+        if foundSafeInTier then
             break
         end
     end
@@ -727,10 +815,11 @@ local function buildBestPlan(s, x, mySpeed, speedMph, latVelX, curLane, maxUsabl
     if not bestPlan then
         local bestEscapeLane = clampedCur
         local bestEscapeVal = -1e9
+        local bestEscapeHitT = 0
         local laneW = RoadConfig.LANE_WIDTH * 0.6
 
         for l1 = minL1, maxL1 do
-            local _, _, hitT = simulateTrajectory(s, x, mySpeed, speedMph, latVelX, l1, 120, isAggro)
+            local _, _, hitT = simulateTrajectory(s, x, mySpeed, speedMph, latVelX, l1, DECEL_FULL, isAggro, 0)
             local lx = Road.laneOffset(laneSide, l1)
             local frontD = 900
             local sideBlocked = false
@@ -749,15 +838,25 @@ local function buildBestPlan(s, x, mySpeed, speedMph, latVelX, curLane, maxUsabl
             if l1 ~= curLane and not sideBlocked then
                 val = val + 220
             end
-            if activePlan and activePlan.lane1 == l1 and hitT > 0.22 then
-                val = val + 80
+            if activePlan and activePlan.lane1 == l1 and hitT > 0.25 then
+                val = val + (laneAge < laneCommitSec and 380 or 220)
             end
             if val > bestEscapeVal then
                 bestEscapeVal = val
                 bestEscapeLane = l1
+                bestEscapeHitT = hitT
             end
         end
-        bestPlan = {lane1 = bestEscapeLane, decel = 120, score = bestEscapeVal, created = os.clock()}
+        bestPlan = {
+            lane1 = bestEscapeLane,
+            decel = DECEL_FULL,
+            score = bestEscapeVal,
+            isEscape = true,
+            hitT = bestEscapeHitT,
+            created = now,
+            laneChangedAt = (activePlan and activePlan.lane1 == bestEscapeLane) and (activePlan.laneChangedAt or now) or now,
+            decelChangedAt = (activePlan and activePlan.decel == DECEL_FULL) and (activePlan.decelChangedAt or now) or now,
+        }
     end
 
     return bestPlan
@@ -781,8 +880,8 @@ local function updateForecasts(now, tMs, curStep, x, mySpeed, latVel, edgeGap, p
         if elapsed >= 0.6 then
             local a3 = fc.act03 or {x = x, v = mySpeed, latV = latVel, gap = edgeGap}
             local line = string.format(
-                "FC t0=%dms step0=%d t=%dms step=%d %d->%d(d=%d %s) | 0.3s: x=%.1f/%.1f v=%.0f/%.0f chg=%s | 0.6s: x=%.1f/%.1f v=%.0f/%.0f gap=%+.1f chg=%s",
-                fc.t0Ms, fc.step0, tMs, curStep, fc.curLane0, fc.tgtLane, fc.decel, fc.reason,
+                "FC t0=%dms step0=%d t=%dms step=%d %d->%d(d=%d tb=%.2f/%.2f %s) | 0.3s: x=%.1f/%.1f v=%.0f/%.0f chg=%s | 0.6s: x=%.1f/%.1f v=%.0f/%.0f gap=%+.1f chg=%s",
+                fc.t0Ms, fc.step0, tMs, curStep, fc.curLane0, fc.tgtLane, fc.decel, fc.thr0 or 0, fc.brk0 or 0, fc.reason,
                 fc.pred03x, a3.x, fc.pred03v, a3.v, fc.changed03 and "Y" or "N",
                 fc.pred06x, x, fc.pred06v, mySpeed, edgeGap, fc.changed06 and "Y" or "N"
             )
@@ -858,18 +957,29 @@ pilot = function(dt)
         elseif activePlan.lane1 > maxUsableLane then
             replanReason = "lane_closed"
         else
-            local stillSafe, curScore, hitT, hitId = simulateTrajectory(s, x, mySpeed, speedMph, latVelX, activePlan.lane1, activePlan.decel, aggressive)
+            local stillSafe, curScore, hitT, hitId = simulateTrajectory(s, x, mySpeed, speedMph, latVelX, activePlan.lane1, activePlan.decel, aggressive, 0)
             oldEvalScore = curScore
             if not stillSafe then
-                replanReason = "unsafe"
-                unsafeInfo = string.format(" hitId=%d hitT=%.2f", hitId or -1, hitT or 0)
+                if activePlan.isEscape then
+                    local prevHitT = activePlan.hitT or 0
+                    if hitT < 0.35 and hitT < prevHitT - 0.12 then
+                        replanReason = "escape_worse"
+                        unsafeInfo = string.format(" hitId=%d hitT=%.2f", hitId or -1, hitT or 0)
+                    elseif (now - planAt > replanInterval) then
+                        replanReason = "interval"
+                        unsafeInfo = string.format(" hitId=%d hitT=%.2f", hitId or -1, hitT or 0)
+                    end
+                else
+                    replanReason = "unsafe"
+                    unsafeInfo = string.format(" hitId=%d hitT=%.2f", hitId or -1, hitT or 0)
+                end
             elseif (now - planAt > replanInterval) then
                 replanReason = "interval"
             end
         end
 
         if replanReason then
-            local newPlan = buildBestPlan(s, x, mySpeed, speedMph, latVelX, curLane, maxUsableLane, aggressive)
+            local newPlan = buildBestPlan(s, x, mySpeed, speedMph, latVelX, curLane, maxUsableLane, aggressive, now)
             activePlan = newPlan
             planAt = now
 
@@ -884,6 +994,7 @@ pilot = function(dt)
                 if #pendingForecasts < 6 then
                     local p3x, p3v = predictStateAt(x, mySpeed, speedMph, latVelX, newPlan.lane1, newPlan.decel, aggressive, 0.3)
                     local p6x, p6v = predictStateAt(x, mySpeed, speedMph, latVelX, newPlan.lane1, newPlan.decel, aggressive, 0.6)
+                    local thr0, brk0 = decelToControls(newPlan.decel, State.inStartArea and math.min(targetMph, 45) or targetMph, speedMph)
                     pendingForecasts[#pendingForecasts + 1] = {
                         t0 = now,
                         t0Ms = tMs,
@@ -892,6 +1003,8 @@ pilot = function(dt)
                         curLane0 = curLane,
                         tgtLane = newPlan.lane1,
                         decel = newPlan.decel,
+                        thr0 = thr0,
+                        brk0 = brk0,
                         pred03x = p3x,
                         pred03v = p3v,
                         pred06x = p6x,
@@ -937,17 +1050,99 @@ pilot = function(dt)
             desired = math.min(desired, 45)
         end
 
-        if activePlan.decel >= 110 then
-            throttle, brake = 0, 1.0
-        elseif activePlan.decel >= 80 then
-            throttle, brake = 0, 0.85
-        elseif activePlan.decel > 0 then
-            throttle, brake = 0, 0.45
-        else
-            local err = desired - speedMph
-            throttle = math.clamp(0.24 + err * 0.055, 0, 1)
-            if err < -6 then
-                brake = math.clamp((-err - 6) * 0.08, 0, 1)
+        throttle, brake = decelToControls(activePlan.decel, desired, speedMph)
+
+        -- Контролируемый замер торможения на прямой (кнопка "Brake cal")
+        if calEnabled and not State.inStartArea then
+            local stepCfg = CAL_STEPS[calIdx]
+            if stepCfg then
+                local laneCenterX = Road.laneOffset(laneSide, curLane)
+                local aheadInLane = 999
+                local laneW = RoadConfig.LANE_WIDTH * 0.6
+                for i = 1, recordCount do
+                    local car = records[i]
+                    if car and type(car.lateral) == "number" and type(car.dist) == "number"
+                        and math.abs(car.lateral - laneCenterX) < laneW then
+                        local ds = Road.deltaS(s, car.dist) * travelDir
+                        if ds >= 0 then aheadInLane = math.min(aheadInLane, ds) end
+                    end
+                end
+
+                if not calState then
+                    local ready = (speedMph >= math.max(55, targetMph - 8))
+                        and (math.abs(laneCenterX - x) < 2.0)
+                        and (curLane <= maxUsableLane)
+                        and (aheadInLane > 380)
+                        and (activePlan.decel == DECEL_GAS)
+                    if ready then
+                        calState = {
+                            lane = curLane,
+                            t0 = now,
+                            v0 = mySpeed,
+                            mph0 = speedMph,
+                            lastSampleT = now,
+                            lastV = mySpeed,
+                            v03 = nil,
+                            t03 = nil,
+                            v06 = nil,
+                            t06 = nil,
+                        }
+                        pushDiag(string.format("CAL_START lvl=%s targetMph=%d v0=%.1f mph0=%.1f brk=%.2f lane=L%d ahead=%.0f",
+                            stepCfg.name, targetMph, mySpeed, speedMph, stepCfg.brk, curLane, aheadInLane))
+                    end
+                end
+
+                if calState then
+                    local elapsed = now - calState.t0
+                    local abort = (aheadInLane < 140) or (calState.lane > maxUsableLane) or (speedMph < 22)
+                    if abort then
+                        pushDiag(string.format("CAL_ABORT lvl=%s dt=%.2fs ahead=%.0f v=%.1f",
+                            stepCfg.name, elapsed, aheadInLane, mySpeed))
+                        calState = nil
+                    else
+                        -- Держим полосу и подаём чистую команду тормоза
+                        targetLane = calState.lane
+                        local calX = Road.laneOffset(laneSide, calState.lane)
+                        local calPt = Road.pointAt(s + travelDir * math.clamp(mySpeed * 0.66, 38, 220), calX)
+                        local calLocal = root.CFrame:PointToObjectSpace(calPt)
+                        steer = math.clamp(math.atan2(calLocal.X, -calLocal.Z) / 0.44 - latVel * 0.014, -maxSteer, maxSteer)
+                        throttle, brake = 0, stepCfg.brk
+
+                        if not calState.v03 and elapsed >= 0.30 then
+                            calState.v03 = mySpeed
+                            calState.t03 = elapsed
+                        end
+                        if not calState.v06 and elapsed >= 0.60 then
+                            calState.v06 = mySpeed
+                            calState.t06 = elapsed
+                        end
+                        if now - calState.lastSampleT >= 0.10 then
+                            local segDt = now - calState.lastSampleT
+                            local instDecel = segDt > 0 and ((calState.lastV - mySpeed) / segDt) or 0
+                            pushDiag(string.format("CAL_TICK lvl=%s dt=%.2fs v=%.1f mph=%.1f thr=%.2f brk=%.2f instDec=%.1f",
+                                stepCfg.name, elapsed, mySpeed, speedMph, throttle, brake, instDecel))
+                            calState.lastSampleT = now
+                            calState.lastV = mySpeed
+                        end
+
+                        if elapsed >= 0.85 then
+                            local avgDec = elapsed > 0 and ((calState.v0 - mySpeed) / elapsed) or 0
+                            local d03 = (calState.v03 and calState.t03 and calState.t03 > 0) and ((calState.v0 - calState.v03) / calState.t03) or 0
+                            local d06 = (calState.v06 and calState.t06 and calState.t06 > 0) and ((calState.v0 - calState.v06) / calState.t06) or 0
+                            pushDiag(string.format("CAL_SUM lvl=%s mph0=%.0f v0=%.1f vEnd=%.1f dt=%.2fs avgDec=%.1f d03=%.1f d06=%.1f brk=%.2f",
+                                stepCfg.name, calState.mph0, calState.v0, mySpeed, elapsed, avgDec, d03, d06, stepCfg.brk))
+                            calState = nil
+                            calIdx = calIdx + 1
+                            if calIdx > #CAL_STEPS then
+                                calEnabled = false
+                                calIdx = 1
+                                note = "Brake cal done! Check diag log."
+                            else
+                                note = "Brake cal: next " .. CAL_STEPS[calIdx].name
+                            end
+                        end
+                    end
+                end
             end
         end
     end
@@ -983,7 +1178,7 @@ pilot = function(dt)
 
     if not trafficValid and speedMph > 40 and not State.inStartArea then
         logPerf("TRAFFIC_DATA_LOST", "Traffic unavailable, applying fallback brake", s, x, speedMph, mySpeed, latVelX, 0)
-    elseif trafficValid and planDecel > 0 and speedMph > 60 and not State.inStartArea then
+    elseif trafficValid and planDecel >= DECEL_LIGHT and speedMph > 60 and not State.inStartArea then
         logPerf("FORCED_BRAKE", "Planner forced decel=" .. tostring(planDecel), s, x, speedMph, mySpeed, latVelX, planDecel)
     end
 
@@ -1092,6 +1287,12 @@ local musicVolButton = button("Music vol: 100%", 12, function()
     if musicGroup and musicGroup.Parent then
         musicGroup.Volume = math.clamp(baseMusicVol * mult, 0, 10)
     end
+end)
+local calButton = button("Brake cal: OFF", 13, function()
+    calEnabled = not calEnabled
+    calIdx = 1
+    calState = nil
+    note = calEnabled and "Brake cal armed (needs clear lane)" or "Brake cal cancelled."
 end)
 
 local close = make("TextButton", {Text = "x", Size = UDim2.fromOffset(32, 32),
@@ -1229,6 +1430,8 @@ local function step(dt)
         diagButton.Text = "Copy diag log (" .. diagCount .. ")"
         worldVolButton.Text = "World/Engine vol: " .. math.round(worldSteps[worldVolIdx] * 100) .. "%"
         musicVolButton.Text = "Music vol: " .. math.round(musicSteps[musicVolIdx] * 100) .. "%"
+        calButton.Text = calEnabled and ("Brake cal: " .. (CAL_STEPS[calIdx] and CAL_STEPS[calIdx].name or "ON")) or "Brake cal: OFF"
+        calButton.BackgroundColor3 = calEnabled and Color3.fromRGB(120, 82, 28) or Color3.fromRGB(39, 46, 60)
     end
 end
 
