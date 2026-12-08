@@ -31,7 +31,7 @@ assert(type(Controls.placeAt) == "function" and type(Road.nearestS) == "function
 
 local alive, farming, boost, autoDaily = true, false, true, true
 local aggressive = false
-local shoulderEnabled = true
+local shoulderEnabled = false
 local speedSteps = {90, 120, 150, 180, 210, 240}
 local speedIndex = 6
 local targetMph = speedSteps[speedIndex]
@@ -1428,7 +1428,13 @@ pilot = function(dt)
         end
 
         local damp = (aggressive and 0.014 or 0.016) * (1 - 0.55 * changeBlend)
-        local targetSteer = math.clamp(rawSteer + latBoost - latVel * damp, -maxSteer, maxSteer)
+        local overLatDamp = 0
+        local maxSafeLatV = aggressive and 18.5 or 14.0
+        if math.abs(latVel) > maxSafeLatV then
+            local excess = math.abs(latVel) - maxSafeLatV
+            overLatDamp = (latVel > 0 and 1 or -1) * math.min(excess * 0.045, 0.45)
+        end
+        local targetSteer = math.clamp(rawSteer + latBoost - latVel * damp - overLatDamp, -maxSteer, maxSteer)
 
         -- Плавное ограничение скорости поворота руля (убирает резкие рывки за 1 кадр)
         local isEmergency = activePlan and (activePlan.decel >= DECEL_FULL or activePlan.isEscape)
@@ -1689,7 +1695,7 @@ local calButton = button("Brake cal: OFF", 13, function()
     calState = nil
     note = calEnabled and "Brake cal armed (needs clear lane)" or "Brake cal cancelled."
 end)
-local shoulderButton = button("Shoulder pass: ON", 14, function()
+local shoulderButton = button("Shoulder pass: OFF", 14, function()
     shoulderEnabled = not shoulderEnabled
     activePlan = nil
 end)
