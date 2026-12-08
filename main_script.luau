@@ -1000,7 +1000,7 @@ local function buildBestPlan(s, x, mySpeed, speedMph, latVelX, curLane, maxUsabl
                         -- 2-шаговый стратегический бонус: если за соседней полосой l1 открывается пустая полоса (например L4 из L2),
                         -- поощряем шаг в сторону l1.
                         local reachBonus = 0
-                        if not isShoulder and not midManeuver and l1 ~= clampedCur and curOpenDist < 260 then
+                        if not isShoulder and not midManeuver and l1 ~= clampedCur and curOpenDist < 420 then
                             local stepDir = l1 > clampedCur and 1 or -1
                             local bestBeyond = 0
                             local probe = l1 + stepDir
@@ -1018,19 +1018,7 @@ local function buildBestPlan(s, x, mySpeed, speedMph, latVelX, curLane, maxUsabl
                         local targetX = getLaneX(laneSide, l1)
                         local reversingLat = math.abs(latVelX) > 6.5 and ((targetX - x) * latVelX < -1.0)
                         local revPenalty = reversingLat and (math.abs(latVelX) * 18) or 0
-                        -- Приоритет быстрых полос (L1 ~88 км/ч, L2 ~80 км/ч) над медленной L4 (~64 км/ч < 70 км/ч порога стрика)
-                        local laneSpeedBias = 0
-                        if not isShoulder then
-                            if l1 == 1 then
-                                laneSpeedBias = 35
-                            elseif l1 == 2 then
-                                laneSpeedBias = 20
-                            elseif l1 == RoadConfig.LANES_PER_SIDE then
-                                laneSpeedBias = (speedMph < 65) and -70 or -25
-                            end
-                        end
-
-                        local finalScore = score + decelKeepBonus + reachBonus + laneSpeedBias - changePenalty - revPenalty
+                        local finalScore = score + decelKeepBonus + reachBonus - changePenalty - revPenalty
                         if finalScore > bestScore then
                             bestScore = finalScore
                             bestPlan = {
