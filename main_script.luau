@@ -952,7 +952,7 @@ local function buildBestPlan(s, x, mySpeed, speedMph, latVelX, curLane, maxUsabl
     local bestScore = -1e9
 
     local shoulderClearAhead = (getSafeMaxLaneAhead(s, mySpeed, 300) == RoadConfig.LANES_PER_SIDE)
-    local shoulderRayOk = shoulderClearAhead and checkShoulderClearByRaycast(s, laneSide, mySpeed, now)
+    local shoulderRayOk = shoulderEnabled and shoulderClearAhead and checkShoulderClearByRaycast(s, laneSide, mySpeed, now)
     local shoulderWantReturn = shoulderEnteredAt and ((now - shoulderEnteredAt) >= 1.8) or false
     local shoulderOnCooldown = now < shoulderCooldownUntil
     local shoulderPhysOk = shoulderEnabled and isAggro and (maxUsableLane == RoadConfig.LANES_PER_SIDE) and shoulderRayOk and (speedMph <= 165)
